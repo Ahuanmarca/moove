@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target="fotos_fecha_ok"   # destination folder inside current directory
+
+# ---------------------------------------------------------
+# 0. Helper: check if a file passes the reliability criteria
+# ---------------------------------------------------------
+passes_checks() {
+  local file="$1"
+
+  # Extract directory year from current directory name
+  local dir_year
+  dir_year="$(basename "$PWD")"
+
+  # dir_year must look like a 4-digit year
+  if ! [[ "$dir_year" =~ ^[0-9]{4}$ ]]; then
+    # If the directory is not a year, we consider this unsafe for this script
+    return 1
+  fi
+
+  # 1) Must have DateTimeOriginal, and match dir_year
+  local dto_year
+  dto_year="$(exiftool -s -s -s -DateTimeOriginal -d '%Y' "$file" 2>/dev/null || true)"
+  if [[ -z "$dto_year" ]]; then
+    return 1
+  fi
+  if [[ "$dto_year" != "$dir_year" ]]; then
+    return 1
+  fi
+
+  # Now we know:
+  # - the file has DateTimeOriginal
+  # - its year matches the current directory name
+
+  # 2) Exception 1:
+  #    If filename starts with a date (YYYY-MM-DD, YYYYMMDD, YYYY_MM_DD, etc.)
+  #    and that year does NOT match dto_year, do NOT trust the file.
+  local base name
+  base="$(basename "$file")"
+  name="${base%.*}"
+
+  if [[ "$name" =~ ^([0-9]{4})[-_]?([0-9]{2})[-_]?([0-9]{2}) ]]; then
+    local fname_year="${BASH_REMATCH[1]}"
+    if [[ "$fname_year" != "$dto_year" ]]; then
+      return 1
+    fi
+  fi
+
+  # 3) Exception 2:
+  #    Filename looks like a long random/WhatsApp-like string.
+  #    Heuristic: long (>= 40 chars) and mostly alnum/_/-
+  local name_len=${#name}
+  if (( name_len >= 40 )); then
+    if [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]]; then
+      # Also treat UUID-ish strings as suspicious
+      if [[ "$name" =~ ^[0-9a-fA-F-]{30,}$ ]]; then
+        return 1
+      fi
+      # Or just long random-looking string without clear structure
+      return 1
+    fi
+  fi
+
+  # If we got here, the file passes all checks
+  return 0
+}
+
+# ---------------------------------------------------------
+# 1. Parse arguments
+#    - default mode: dry
+#    - required: --dirs dir1 dir2 ...
+# ---------------------------------------------------------
+mode="dry"
+dirs=()
+
+if [ "$#" -eq 0 ]; then
+  echo "Error: you must specify at least one directory with --dirs"
+  echo "Try: fechaok --help"
+  exit 1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --dirs )
+      shift
+      if [[ $# -eq 0 ]]; then
+        echo "Error: --dirs requires at least one directory"
+        exit 1
+      fi
+      # collect dirs until next flag or end
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --* )
+            break
+            ;;
+          * )
+            dirs+=("$1")
+            shift
+            ;;
+        esac
+      done
+      ;;
+    -h|--help )
+      echo "Usage:"
+      echo "  fechaok --dirs dir1 [dir2 ...]          # dry run (default, no files moved)"
+      echo "  fechaok --run --dirs dir1 [dir2 ...]    # actually move files, with confirmation"
+      echo
+      echo "Example:"
+      echo "  cd /.../FOTOS/2020"
+      echo "  fechaok --dirs 01 02_whatsapp camara"
+      exit 0
+      ;;
+    * )
+      echo "Unknown option or argument: $1"
+      echo "Try: fechaok --help"
+      exit 1
+      ;;
+  esac
+done
+
+if [ "${#dirs[@]}" -eq 0 ]; then
+  echo "Error: you must specify at least one directory after --dirs"
+  echo "Try: fechaok --help"
+  exit 1
+fi
+
+# ---------------------------------------------------------
+# 2. Safety checks: refuse very dangerous locations
+#    - $HOME
+#    - /
+#    - root of a volume: /Volumes/SomeDisk
+# ---------------------------------------------------------
+if [ "$PWD" = "$HOME" ] || [ "$PWD" = "/" ] || [ "$(dirname "$PWD")" = "/Volumes" ]; then
+  echo "Refusing to run fechaok in this directory:"
+  echo "  $PWD"
+  echo
+  echo "Go to a specific year folder (e.g. /.../FOTOS/2020) and run fechaok there."
+  exit 1
+fi
+
+mkdir -p "$target"
+
+# ---------------------------------------------------------
+# 3. Pre-scan: count subdirectories and files that PASS the checks
+#    only inside the specified dirs
+# ---------------------------------------------------------
+
+# Count subdirectories under the chosen dirs
+num_dirs=0
+for d in "${dirs[@]}"; do
+  if [ ! -d "$d" ]; then
+    echo "Warning: directory '$d' does not exist or is not a directory, skipping."
+    continue
+  fi
+  # -mindepth 1 so we count only subdirs, not the root itself
+  count=$(
+    find "$d" -mindepth 1 -type d \
+      ! -path "./$target" \
+      ! -path "./$target/*" \
+      | wc -l | tr -d ' '
+  )
+  num_dirs=$((num_dirs + count))
+done
+
+# Count files that pass checks
+num_files_ok=0
+while IFS= read -r -d '' file; do
+  if passes_checks "$file"; then
+    num_files_ok=$((num_files_ok + 1))
+  fi
+done < <(
+  for d in "${dirs[@]}"; do
+    if [ -d "$d" ]; then
+      find "$d" -type f \
+        \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \) \
+        ! -path "./$target/*" -print0
+    fi
+  done
+)
+
+echo "fechaok - photos with trusted capture date"
+echo "--------------------------------------------------"
+echo "Current directory (year):     $PWD"
+echo "Directory year (basename):    $(basename "$PWD")"
+echo "Target folder:                ./$target"
+echo "Directories scanned:          ${dirs[*]}"
+echo "Subdirectories found:         $num_dirs"
+echo "Files that will be moved:     $num_files_ok"
+echo
+
+if [ "$mode" = "dry" ]; then
+  echo "Dry run (default). No files will be moved."
+  echo "This will show the mv commands that would be executed."
+  echo "To actually move files, run:"
+  echo "  fechaok --run --dirs ${dirs[*]}"
+  echo
+  mv_cmd="echo mv"
+else
+  if [ "$num_files_ok" -eq 0 ]; then
+    echo "No files passed the reliability checks. Nothing to do."
+    exit 0
+  fi
+
+  echo "You are about to move $num_files_ok files into './$target/'."
+  printf "Type 'yes' to continue: "
+  read -r answer
+  if [ "$answer" != "yes" ]; then
+    echo "Aborted."
+    exit 1
+  fi
+
+  mv_cmd="mv"
+fi
+
+# ---------------------------------------------------------
+# 4. Main loop: find and move (or echo) only files that pass checks
+#    only inside the specified dirs
+# ---------------------------------------------------------
+while IFS= read -r -d '' file; do
+  if ! passes_checks "$file"; then
+    continue
+  fi
+
+  base=$(basename "$file")
+  name="${base%.*}"
+  ext="${base##*.}"
+
+  dest="./$target/$base"
+  i=1
+  # If there's a collision, try "name(1).ext", "name(2).ext", etc.
+  while [ -e "$dest" ]; do
+    dest="./$target/${name}(${i}).${ext}"
+    i=$((i+1))
+  done
+
+  $mv_cmd "$file" "$dest"
+done < <(
+  for d in "${dirs[@]}"; do
+    if [ -d "$d" ]; then
+      find "$d" -type f \
+        \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \) \
+        ! -path "./$target/*" -print0
+    fi
+  done
+)

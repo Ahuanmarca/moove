@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode="dry"
+collapse="false"
+
+# ---------------------------------------------------------
+# 1. Parse arguments
+# ---------------------------------------------------------
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --collapse )
+      collapse="true"
+      shift
+      ;;
+    -h|--help )
+      echo "Usage:"
+      echo "  renamedirs                # dry run (default)"
+      echo "  renamedirs --run          # apply changes"
+      echo "  renamedirs --collapse     # dry run + collapse multiple _"
+      echo "  renamedirs --run --collapse"
+      exit 0
+      ;;
+    * )
+      echo "Unknown argument: $1"
+      exit 1
+      ;;
+  esac
+done
+
+echo "renamedirs - normalize directory names"
+echo "--------------------------------------"
+echo "Mode:        $mode"
+echo "Collapse _:  $collapse"
+echo
+
+mv_cmd="mv -n"
+[[ "$mode" = "dry" ]] && mv_cmd="echo mv -n"
+
+# ---------------------------------------------------------
+# 2. Main loop (directories only, bottom-up)
+# ---------------------------------------------------------
+find . -depth -type d -print0 |
+while IFS= read -r -d '' dir; do
+  base="$(basename "$dir")"
+  parent="$(dirname "$dir")"
+
+  new="$(printf '%s' "$base" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed 's/[- ]/_/g; s/(/_/g; s/)//g')"
+
+  if [[ "$collapse" == "true" ]]; then
+    new="$(printf '%s' "$new" | sed 's/_\+/_/g')"
+  fi
+
+  if [[ "$base" != "$new" ]]; then
+    $mv_cmd "$dir" "$parent/$new"
+  fi
+done

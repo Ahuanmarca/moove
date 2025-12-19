@@ -1,0 +1,327 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# burstlabel: trata ráfagas de la Sony A7III (ILCE-7M3)
+#
+# Asume archivos renombrados a:
+#   YYYYMMDD_hhmmss_mmm.ext
+# con posibles colisiones:
+#   YYYYMMDD_hhmmss_mmm.jpg
+#   YYYYMMDD_hhmmss_mmm(1).jpg
+#   YYYYMMDD_hhmmss_mmm(2).jpg
+#
+# Solo para Model = ILCE-7M3:
+# - Agrupa por "root" (YYYYMMDD_hhmmss_mmm + misma extensión)
+# - Si todos los archivos del grupo tienen el MISMO hash -> duplicados reales -> no toca nada
+# - Si hay al menos 2 hashes distintos -> ráfaga -> renombra a:
+#     root_00.ext, root_01.ext, ...
+#
+# Uso:
+#   burstlabel --dirs DIR1 [DIR2 ...]          # dry run
+#   burstlabel --run --dirs DIR1 [DIR2 ...]    # renombrar de verdad
+
+mode="dry"
+dirs=()
+
+# ---------------------------------------------------------
+# 1. Parse arguments
+# ---------------------------------------------------------
+if [[ $# -eq 0 ]]; then
+  echo "Error: debes especificar carpetas con --dirs"
+  echo "Ejemplo:"
+  echo "  burstlabel --dirs fotos_fecha_ok"
+  exit 1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --dirs )
+      shift
+      if [[ $# -eq 0 ]]; then
+        echo "Error: --dirs requiere al menos una carpeta"
+        exit 1
+      fi
+      while [[ $# -gt 0 && "$1" != --* ]]; do
+        dirs+=("$1")
+        shift
+      done
+      ;;
+    -h|--help )
+      echo "Usage:"
+      echo "  burstlabel --dirs DIR1 [DIR2 ...]       # dry run (no renombra nada)"
+      echo "  burstlabel --run --dirs DIR1 [DIR2 ...] # renombra de verdad"
+      echo
+      echo "Solo actúa sobre fotos con Model = ILCE-7M3"
+      echo "y nombres tipo:"
+      echo "  YYYYMMDD_hhmmss_mmm.jpg"
+      echo "  YYYYMMDD_hhmmss_mmm(1).jpg"
+      echo "  YYYYMMDD_hhmmss_mmm(2).jpg"
+      echo
+      echo "Si hay ráfagas (mismo root pero contenido distinto), las renombra a:"
+      echo "  root_00.ext, root_01.ext, ..."
+      exit 0
+      ;;
+    * )
+      echo "Unknown argument: $1"
+      echo "Try: burstlabel --help"
+      exit 1
+      ;;
+  esac
+done
+
+if [[ ${#dirs[@]} -eq 0 ]]; then
+  echo "Error: no se han especificado directorios con --dirs"
+  exit 1
+fi
+
+# ---------------------------------------------------------
+# 2. Checks básicos
+# ---------------------------------------------------------
+if ! command -v exiftool >/dev/null 2>&1; then
+  echo "Error: exiftool no está instalado o no está en el PATH."
+  exit 1
+fi
+
+if ! command -v shasum >/dev/null 2>&1; then
+  echo "Error: shasum no está disponible (se usa para comparar contenido)."
+  exit 1
+fi
+
+for d in "${dirs[@]}"; do
+  if [[ ! -d "$d" ]]; then
+    echo "Error: '$d' no es un directorio válido."
+    exit 1
+  fi
+done
+
+echo "burstlabel - etiquetar ráfagas Sony ILCE-7M3"
+echo "--------------------------------------------"
+echo "Current directory:   $PWD"
+echo "Mode:                $mode"
+echo "Dirs to scan:        ${dirs[*]}"
+echo
+
+# ---------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------
+
+# Devuelve SHA-1 del fichero
+get_hash() {
+  shasum -a 1 "$1" | awk '{print $1}'
+}
+
+# Procesa un grupo de archivos que comparten el mismo "root" + extensión
+process_group() {
+  local groupkey="$1"; shift
+  local files=("$@")
+
+  local n="${#files[@]}"
+  if (( n <= 1 )); then
+    # solo un archivo: no hay nada que hacer
+    return
+  fi
+
+  # Parseamos root y extensión a partir de groupkey
+  local base root ext ext_lc dirpath
+  base="$(basename "$groupkey")"
+  ext="${base##*.}"
+  ext_lc="$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')"
+  root="${base%.*}"
+  dirpath="$(dirname "$groupkey")"
+
+  # Calculamos hashes de todos los archivos del grupo
+  local -a hashes
+  hashes=()
+  local f
+  for f in "${files[@]}"; do
+    hashes+=("$(get_hash "$f")")
+  done
+
+  # ¿Todos los hashes iguales?
+  local all_equal="true"
+  local first_hash="${hashes[0]}"
+  for h in "${hashes[@]}"; do
+    if [[ "$h" != "$first_hash" ]]; then
+      all_equal="false"
+      break
+    fi
+  done
+
+  if [[ "$all_equal" == "true" ]]; then
+    # Probablemente duplicados reales (misma ráfaga exacta / mismas copias)
+    echo "Grupo '$groupkey': todos los archivos tienen el mismo hash. No se renombra (posibles duplicados reales)."
+    return
+  fi
+
+  # Si llegamos aquí: hay al menos dos hashes distintos -> ráfaga real.
+  # Ordenamos los archivos por nombre para tener un orden estable.
+  IFS=$'\n' read -r -d '' -a sorted_files < <(printf '%s\n' "${files[@]}" | sort && printf '\0')
+
+  # Construimos nombres destino root_00.ext, root_01.ext, ...
+  local -a dests
+  dests=()
+  local i=0
+  for f in "${sorted_files[@]}"; do
+    local idx
+    idx=$(printf '%02d' "$i")
+    dests+=("$dirpath/${root}_${idx}.${ext_lc}")
+    ((i++))
+  done
+
+  # Comprobamos colisiones con ficheros ajenos al grupo
+  # Si alguna ruta destino existe y NO es uno de los archivos del grupo -> abortamos el grupo
+  local dpath exists_conflict="false"
+  for dpath in "${dests[@]}"; do
+    if [[ -e "$dpath" ]]; then
+      # ¿pertenece al grupo actual?
+      local in_group="false"
+      for f in "${files[@]}"; do
+        if [[ "$f" == "$dpath" ]]; then
+          in_group="true"
+          break
+        fi
+      done
+      if [[ "$in_group" == "false" ]]; then
+        echo "WARNING: destino '$dpath' ya existe fuera del grupo. No renombro el grupo '$groupkey'."
+        exists_conflict="true"
+        break
+      fi
+    fi
+  done
+
+  if [[ "$exists_conflict" == "true" ]]; then
+    return
+  fi
+
+  echo "Grupo ráfaga detectado para root '$root' en '$dirpath':"
+  echo "  Archivos:"
+  for f in "${sorted_files[@]}"; do
+    echo "    $f"
+  done
+  echo "  Se renombrarán a:"
+  i=0
+  for dpath in "${dests[@]}"; do
+    echo "    $dpath"
+  done
+
+  if [[ "$mode" == "dry" ]]; then
+    echo "  [dry-run] Comandos mv que se ejecutarían:"
+    local idx
+    for ((idx=0; idx<${#sorted_files[@]}; idx++)); do
+      echo "    mv \"${sorted_files[$idx]}\" \"${dests[$idx]}\""
+    done
+    echo
+    return
+  fi
+
+  # Modo run: renombrado en dos fases para evitar pisar nombres.
+  echo "  Renombrando (fase 1: nombres temporales)..."
+  local -a temps
+  temps=()
+  local idx
+  for ((idx=0; idx<${#sorted_files[@]}; idx++)); do
+    f="${sorted_files[$idx]}"
+    local tmp="${f}.__bursttmp__$$.$idx"
+    mv "$f" "$tmp"
+    temps+=("$tmp")
+  done
+
+  echo "  Renombrando (fase 2: nombres finales)..."
+  for ((idx=0; idx<${#temps[@]}; idx++)); do
+    mv "${temps[$idx]}" "${dests[$idx]}"
+  done
+
+  echo "  Done."
+  echo
+}
+
+# ---------------------------------------------------------
+# 3. Construimos lista de (groupkey, filepath) usando exiftool
+#    Sólo para Model = ILCE-7M3 y nombres sospechosos
+# ---------------------------------------------------------
+
+tmpfile="$(mktemp)"
+trap 'rm -f "$tmpfile"' EXIT
+
+# Total candidates para la barra (rápido: solo count de extensiones)
+total_candidates=$(
+  for d in "${dirs[@]}"; do
+    [[ -d "$d" ]] || continue
+    find "$d" -type f \
+      \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' -o -iname '*.heif' \)
+  done | wc -l | tr -d ' '
+)
+
+prescan_processed=0
+
+# exiftool:
+# -r   recursivo
+# -ext jpg/jpeg/heic/heif
+# -Model -FilePath -T -> "Model<TAB>FilePath"
+exiftool -r \
+  -ext jpg -ext jpeg -ext heic -ext heif \
+  -Model -FilePath -T \
+  "${dirs[@]}" |
+while IFS=$'\t' read -r model path; do
+  prescan_processed=$((prescan_processed + 1))
+  printf "\rPre-scan (exiftool): %d / %d" "$prescan_processed" "$total_candidates"
+
+  # Filtramos solo ILCE-7M3
+  if [[ "$model" != "ILCE-7M3" ]]; then
+    continue
+  fi
+
+  base="$(basename "$path")"
+  dirpath="$(dirname "$path")"
+  ext="${base##*.}"
+  ext_lc="$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')"
+  name="${base%.*}"
+
+  # Match nombres sospechosos de ráfaga/colisión:
+  #   root.ext
+  #   root(n).ext
+  # donde root = YYYYMMDD_hhmmss_mmm
+  if [[ "$name" =~ ^([0-9]{8}_[0-9]{6}_[0-9]{3})(\([0-9]+\))?$ ]]; then
+    root="${BASH_REMATCH[1]}"
+
+    # groupkey = ruta base sin paréntesis
+    groupkey="$dirpath/${root}.${ext_lc}"
+
+    printf '%s\t%s\n' "$groupkey" "$path" >> "$tmpfile"
+  fi
+done
+
+echo
+echo
+
+# Si no hay nada, salir
+if [[ ! -s "$tmpfile" ]]; then
+  echo "No se han encontrado fotos ILCE-7M3 con nombres sospechosos de ráfaga."
+  exit 0
+fi
+
+# Ordenamos por groupkey para procesar grupo a grupo
+sort -k1,1 "$tmpfile" | {
+  current_group=""
+  files=()
+
+  while IFS=$'\t' read -r group path; do
+    if [[ "$group" != "$current_group" ]]; then
+      if [[ -n "$current_group" && ${#files[@]} -gt 0 ]]; then
+        process_group "$current_group" "${files[@]}"
+      fi
+      current_group="$group"
+      files=()
+    fi
+    files+=("$path")
+  done
+
+  # Último grupo
+  if [[ -n "$current_group" && ${#files[@]} -gt 0 ]]; then
+    process_group "$current_group" "${files[@]}"
+  fi
+}

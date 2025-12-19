@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Ajusta FileCreateDate y FileModifyDate para que coincidan con DateTimeOriginal
+# Solo para fotos (jpg, jpeg, heic)
+# Uso:
+#   touchdto --dirs fotos1 fotos2
+#   touchdto --run --dirs fotos1 fotos2
+#   touchdto --run --no-prescan --dirs fotos1 fotos2
+
+mode="dry"
+dirs=()
+no_prescan="false"
+
+# ---------------------------------------------------------
+# 1. Parse arguments
+# ---------------------------------------------------------
+if [[ $# -eq 0 ]]; then
+  echo "Error: debes especificar carpetas con --dirs"
+  echo "Ejemplo:"
+  echo "  touchdto --dirs fotos procesadas"
+  exit 1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --no-prescan )
+      no_prescan="true"
+      shift
+      ;;
+    --dirs )
+      shift
+      if [[ $# -eq 0 ]]; then
+        echo "Error: --dirs requiere al menos una carpeta"
+        exit 1
+      fi
+      while [[ $# -gt 0 && "$1" != --* ]]; do
+        dirs+=("$1")
+        shift
+      done
+      ;;
+    -h|--help )
+      echo "Usage:"
+      echo "  touchdto --dirs DIR1 [DIR2 ...]                       # dry run"
+      echo "  touchdto --run --dirs DIR1 [DIR2 ...]                 # aplica cambios (con pre-scan + confirmación)"
+      echo "  touchdto --run --no-prescan --dirs DIR1 [DIR2 ...]    # aplica cambios SIN pre-scan NI confirmación"
+      exit 0
+      ;;
+    * )
+      echo "Unknown argument: $1"
+      echo "Try: touchdto --help"
+      exit 1
+      ;;
+  esac
+done
+
+# ---------------------------------------------------------
+# 2. Checks básicos
+# ---------------------------------------------------------
+if ! command -v exiftool >/dev/null 2>&1; then
+  echo "Error: exiftool no está instalado o no está en el PATH."
+  exit 1
+fi
+
+# Safety: no ejecutar esto desde /, ~ o raíz de volumen
+if [[ "$PWD" = "$HOME" || "$PWD" = "/" || "$(dirname "$PWD")" = "/Volumes" ]]; then
+  echo "Safety check: no ejecuto touchdto en $PWD"
+  echo "Navega a una carpeta más específica (por ejemplo, un año) antes de usarlo."
+  exit 1
+fi
+
+# ---------------------------------------------------------
+# 3. Preparar log
+# ---------------------------------------------------------
+ts="$(date +"%Y%m%d_%H%M%S")"
+log_file="touchdto_log_${ts}.txt"
+
+echo "touchdto - sync filesystem dates with DateTimeOriginal" | tee "$log_file"
+echo "------------------------------------------------------" | tee -a "$log_file"
+echo "Current directory:   $PWD" | tee -a "$log_file"
+echo "Mode:                $mode" | tee -a "$log_file"
+echo "Dirs to scan:        ${dirs[*]}" | tee -a "$log_file"
+echo "No pre-scan:         $no_prescan" | tee -a "$log_file"
+echo "Log file:            $log_file" | tee -a "$log_file"
+echo | tee -a "$log_file"
+
+changed_count=0
+skipped_no_dto=0
+total_candidates=0
+
+files_to_process=()
+
+# ---------------------------------------------------------
+# 4. Total candidates (para barra de progreso del pre-scan)
+#    (solo si hay pre-scan)
+# ---------------------------------------------------------
+if [[ "$no_prescan" != "true" ]]; then
+  total_candidates=$(
+    for d in "${dirs[@]}"; do
+      [[ -d "$d" ]] || continue
+      find "$d" -type f \
+        \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \)
+    done | wc -l | tr -d ' '
+  )
+
+  # ---------------------------------------------------------
+  # 5. Pre-scan con barra de progreso:
+  #    contar archivos con/ sin DTO y construir lista a procesar
+  # ---------------------------------------------------------
+  prescan_processed=0
+
+  while IFS= read -r -d '' file; do
+    prescan_processed=$((prescan_processed + 1))
+    printf "\rPre-scan (checking DTO): %d / %d" "$prescan_processed" "$total_candidates"
+
+    dto="$(exiftool -s -s -s -DateTimeOriginal -d '%Y:%m:%d %H:%M:%S' "$file" 2>/dev/null || true)"
+    if [[ -z "$dto" ]]; then
+      skipped_no_dto=$((skipped_no_dto + 1))
+      continue
+    fi
+    files_to_process+=("$file")
+  done < <(
+    for d in "${dirs[@]}"; do
+      [[ -d "$d" ]] || { echo; echo "Warning: '$d' no es un directorio. Ignorando." | tee -a "$log_file"; continue; }
+      find "$d" -type f \
+        \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \) \
+        -print0
+    done
+  )
+
+  echo
+  echo
+
+  num_to_process=${#files_to_process[@]}
+
+  echo "Archivos candidatos (jpg/jpeg/heic): $total_candidates" | tee -a "$log_file"
+  echo "Archivos SIN DateTimeOriginal:       $skipped_no_dto" | tee -a "$log_file"
+  echo "Archivos a los que se aplicará cambio: $num_to_process" | tee -a "$log_file"
+  echo | tee -a "$log_file"
+
+  if [[ "$mode" = "dry" ]]; then
+    echo "Dry run: no se modificará ningún archivo." | tee -a "$log_file"
+    echo "Se mostrarán (y loguearán) los cambios que se realizarían." | tee -a "$log_file"
+    echo | tee -a "$log_file"
+  else
+    if (( num_to_process == 0 )); then
+      echo "No hay archivos con DateTimeOriginal. Nada que hacer." | tee -a "$log_file"
+      exit 0
+    fi
+
+    echo "Vas a modificar fechas de filesystem (Created/Modified) de $num_to_process archivo(s)." | tee -a "$log_file"
+    printf "Escribe 'yes' para continuar: "
+    read -r answer
+    if [[ "$answer" != "yes" ]]; then
+      echo "Aborted." | tee -a "$log_file"
+      exit 1
+    fi
+    echo | tee -a "$log_file"
+  fi
+else
+  # Sin pre-scan: no sabemos total_candidates ni num_to_process.
+  # En --run tampoco pedimos confirmación (por diseño del flag).
+  echo "Modo --no-prescan: se procesarán directamente los candidatos y se saltarán los que no tengan DateTimeOriginal." | tee -a "$log_file"
+  if [[ "$mode" = "run" ]]; then
+    echo "Modo --run + --no-prescan: NO habrá confirmación interactiva." | tee -a "$log_file"
+  fi
+  echo | tee -a "$log_file"
+fi
+
+# ---------------------------------------------------------
+# 6. Bucle principal
+# ---------------------------------------------------------
+if [[ "$no_prescan" != "true" ]]; then
+  # Con pre-scan: usamos la lista
+  for file in "${files_to_process[@]}"; do
+    dto="$(exiftool -s -s -s -DateTimeOriginal -d '%Y:%m:%d %H:%M:%S' "$file" 2>/dev/null || true)"
+    if [[ -z "$dto" ]]; then
+      skipped_no_dto=$((skipped_no_dto + 1))
+      continue
+    fi
+
+    old_create="$(exiftool -s -s -s -FileCreateDate -d '%Y:%m:%d %H:%M:%S%z' "$file" 2>/dev/null || true)"
+    old_modify="$(exiftool -s -s -s -FileModifyDate -d '%Y:%m:%d %H:%M:%S%z' "$file" 2>/dev/null || true)"
+
+    if [[ "$mode" = "dry" ]]; then
+      echo "[DRY] $file" | tee -a "$log_file"
+      echo "      DateTimeOriginal : $dto" | tee -a "$log_file"
+      echo "      FileCreateDate   : $old_create  ->  $dto" | tee -a "$log_file"
+      echo "      FileModifyDate   : $old_modify  ->  $dto" | tee -a "$log_file"
+      echo | tee -a "$log_file"
+    else
+      exiftool -overwrite_original \
+        "-FileCreateDate<DateTimeOriginal" \
+        "-FileModifyDate<DateTimeOriginal" \
+        "$file" >/dev/null
+
+      echo "[APPLIED] $file" | tee -a "$log_file"
+      echo "          DateTimeOriginal : $dto" | tee -a "$log_file"
+      echo "          FileCreateDate   : $old_create  ->  $dto" | tee -a "$log_file"
+      echo "          FileModifyDate   : $old_modify  ->  $dto" | tee -a "$log_file"
+      echo | tee -a "$log_file"
+    fi
+
+    ((changed_count++))
+  done
+else
+  # Sin pre-scan: recorremos directamente todos los candidatos
+  while IFS= read -r -d '' file; do
+    dto="$(exiftool -s -s -s -DateTimeOriginal -d '%Y:%m:%d %H:%M:%S' "$file" 2>/dev/null || true)"
+    if [[ -z "$dto" ]]; then
+      skipped_no_dto=$((skipped_no_dto + 1))
+      continue
+    fi
+
+    old_create="$(exiftool -s -s -s -FileCreateDate -d '%Y:%m:%d %H:%M:%S%z' "$file" 2>/dev/null || true)"
+    old_modify="$(exiftool -s -s -s -FileModifyDate -d '%Y:%m:%d %H:%M:%S%z' "$file" 2>/dev/null || true)"
+
+    if [[ "$mode" = "dry" ]]; then
+      echo "[DRY] $file" | tee -a "$log_file"
+      echo "      DateTimeOriginal : $dto" | tee -a "$log_file"
+      echo "      FileCreateDate   : $old_create  ->  $dto" | tee -a "$log_file"
+      echo "      FileModifyDate   : $old_modify  ->  $dto" | tee -a "$log_file"
+      echo | tee -a "$log_file"
+    else
+      exiftool -overwrite_original \
+        "-FileCreateDate<DateTimeOriginal" \
+        "-FileModifyDate<DateTimeOriginal" \
+        "$file" >/dev/null
+
+      echo "[APPLIED] $file" | tee -a "$log_file"
+      echo "          DateTimeOriginal : $dto" | tee -a "$log_file"
+      echo "          FileCreateDate   : $old_create  ->  $dto" | tee -a "$log_file"
+      echo "          FileModifyDate   : $old_modify  ->  $dto" | tee -a "$log_file"
+      echo | tee -a "$log_file"
+    fi
+
+    ((changed_count++))
+  done < <(
+    for d in "${dirs[@]}"; do
+      [[ -d "$d" ]] || { echo "Warning: '$d' no es un directorio. Ignorando." | tee -a "$log_file"; continue; }
+      find "$d" -type f \
+        \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \) \
+        -print0
+    done
+  )
+fi
+
+# ---------------------------------------------------------
+# 7. Resumen final
+# ---------------------------------------------------------
+echo "Resumen final:" | tee -a "$log_file"
+if [[ "$no_prescan" != "true" ]]; then
+  echo "  Total candidatos (jpg/jpeg/heic): $total_candidates" | tee -a "$log_file"
+else
+  echo "  Total candidatos (jpg/jpeg/heic): (no-prescan)" | tee -a "$log_file"
+fi
+echo "  Sin DateTimeOriginal:             $skipped_no_dto" | tee -a "$log_file"
+echo "  Procesados (con DTO):             $changed_count" | tee -a "$log_file"
+echo "  Log guardado en:                  $log_file" | tee -a "$log_file"
+
+if [[ "$mode" = "dry" ]]; then
+  echo
+  echo "Dry run: no se ha modificado nada."
+  echo "Para aplicar realmente los cambios, ejecuta:"
+  echo "  touchdto --run ${no_prescan:+--no-prescan }--dirs ${dirs[*]}"
+fi

@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# deduptime: elimina duplicados basados en timestamp + (n) + tamaño
+# Asume que los archivos han sido renombrados previamente a:
+#   YYYYMMDD_hhmmss_milliseconds.ext
+#
+# Elimina solo archivos del tipo:
+#   base(1).ext, base(2).ext, ...
+# cuando existe base.ext con el MISMO tamaño.
+
+mode="dry"
+dirs=()
+allow_mismatch="false"
+
+# ---------------------------------------------------------
+# 1. Parse arguments
+# ---------------------------------------------------------
+if [[ $# -eq 0 ]]; then
+  echo "Error: debes especificar carpetas con --dirs"
+  echo "Ejemplo:"
+  echo "  deduptime --dirs fotos_fecha_ok"
+  exit 1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --dirs )
+      shift
+      if [[ $# -eq 0 ]]; then
+        echo "Error: --dirs requiere al menos una carpeta"
+        exit 1
+      fi
+      while [[ $# -gt 0 && "$1" != --* ]]; do
+        dirs+=("$1")
+        shift
+      done
+      ;;
+    --allow-size-mismatch )
+      allow_mismatch="true"
+      shift
+      ;;
+    -h|--help )
+      echo "Usage:"
+      echo "  deduptime --dirs DIR1 [DIR2 ...]                 # dry run (no borra nada)"
+      echo "  deduptime --run --dirs DIR1 [DIR2 ...]           # borra de verdad"
+      echo "  deduptime --run --allow-size-mismatch --dirs DIR # permite borrar duplicados más pequeños aunque difiera el size"
+      echo
+      echo "Este script asume que:"
+      echo "  1) Los archivos han sido renombrados previamente según DateTimeOriginal"
+      echo "  2) Por defecto, los duplicados tienen nombres base(n).ext y mismo tamaño que base.ext"
+      echo "  3) Con --allow-size-mismatch, se pueden borrar también duplicados de menor tamaño."
+      exit 0
+      ;;
+    * )
+      echo "Unknown argument: $1"
+      echo "Try: deduptime --help"
+      exit 1
+      ;;
+  esac
+done
+
+# ---------------------------------------------------------
+# 2. Safety check del directorio actual
+# ---------------------------------------------------------
+if [[ "$PWD" = "$HOME" || "$PWD" = "/" || "$(dirname "$PWD")" = "/Volumes" ]]; then
+  echo "Safety check: no ejecuto deduptime en $PWD"
+  echo "Debes navegar a una carpeta segura, por ejemplo un año:"
+  echo "   cd /ruta/FOTOS/2020"
+  exit 1
+fi
+
+echo "deduptime - remove duplicate photos based on timestamp + size"
+echo "-------------------------------------------------------------"
+echo "Current directory:   $PWD"
+echo "Mode:                $mode"
+echo "Dirs to scan:        ${dirs[*]}"
+echo "Allow size mismatch: $allow_mismatch"
+echo
+echo "ADVERTENCIA:"
+echo "  Este script asume que los archivos ya han sido renombrados"
+echo "  según DateTimeOriginal (por ejemplo con 'renamedto'), y que"
+echo "  los duplicados tienen el mismo timestamp y nombres"
+echo "  tipo base.jpg, base(1).jpg, base(2).jpg, etc."
+echo "  Con --allow-size-mismatch se pueden eliminar duplicados más pequeños"
+echo "  aunque el tamaño no coincida exactamente."
+echo
+
+# ---------------------------------------------------------
+# 3. Recolección de candidatos
+# ---------------------------------------------------------
+total_files=0
+dup_candidates=()   # archivos que cumplen patrón base(n).ext + criterio de tamaño
+skipped_no_base=0
+skipped_size_mismatch=0
+
+# Helper para obtener tamaño de archivo (portátil)
+get_size() {
+  # wc -c incluye espacios, así que hacemos trim simple
+  local sz
+  sz=$(wc -c <"$1")
+  sz="${sz#"${sz%%[![:space:]]*}"}"
+  sz="${sz%"${sz##*[![:space:]]}"}"
+  printf '%s' "$sz"
+}
+
+# Total de candidatos para barra de progreso del pre-scan
+total_candidates=$(
+  for d in "${dirs[@]}"; do
+    [[ -d "$d" ]] || continue
+    find "$d" -type f \
+      \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \)
+  done | wc -l | tr -d ' '
+)
+
+prescan_processed=0
+
+while IFS= read -r -d '' file; do
+  total_files=$((total_files + 1))
+  prescan_processed=$((prescan_processed + 1))
+  printf "\rPre-scan: %d / %d" "$prescan_processed" "$total_candidates"
+
+  base="$(basename "$file")"
+  dirpath="$(dirname "$file")"
+
+  # Separar nombre y extensión
+  name="${base%.*}"
+  ext="${base##*.}"
+  ext_lc="$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')"
+
+  # ¿Es un nombre con sufijo (n)?
+  # Ejemplo: 20200124_100051_188(1) -> root="20200124_100051_188", n="1"
+  if [[ "$name" =~ ^(.+)\(([0-9]+)\)$ ]]; then
+    root="${BASH_REMATCH[1]}"
+    num="${BASH_REMATCH[2]}"
+
+    # Archivo base esperado (sin paréntesis)
+    basefile="${dirpath}/${root}.${ext_lc}"
+
+    # Normalizamos el propio archivo a misma extensión minúscula
+    # (aunque el sistema sea case-insensitive, esto nos ayuda a ser consistentes)
+    thisfile="${dirpath}/${name}.${ext}"
+
+    # Comprobamos que el base existe
+    if [[ ! -e "$basefile" ]]; then
+      skipped_no_base=$((skipped_no_base + 1))
+      continue
+    fi
+
+    # Comprobar tamaño
+    size_base=$(get_size "$basefile")
+    size_this=$(get_size "$thisfile")
+
+    if [[ "$size_base" != "$size_this" ]]; then
+      if [[ "$allow_mismatch" == "true" ]]; then
+        # solo borrar si el duplicado es más pequeño que el base
+        if (( size_this < size_base )); then
+          dup_candidates+=("$thisfile")
+        else
+          skipped_size_mismatch=$((skipped_size_mismatch + 1))
+        fi
+      else
+        skipped_size_mismatch=$((skipped_size_mismatch + 1))
+      fi
+      continue
+    fi
+
+    # Si llegamos aquí, tamaños iguales: duplicado seguro
+    dup_candidates+=("$thisfile")
+  fi
+
+done < <(
+  for d in "${dirs[@]}"; do
+    [[ -d "$d" ]] || { echo; echo "Warning: '$d' no es un directorio. Ignorando."; continue; }
+    find "$d" -type f \
+      \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \) \
+      -print0
+  done
+)
+
+echo
+echo
+
+num_dups=${#dup_candidates[@]}
+
+echo "Archivos analizados (jpg/jpeg/heic):        $total_files"
+echo "Candidatos duplicados a eliminar:          $num_dups"
+echo "Saltados (no existe base sin paréntesis):  $skipped_no_base"
+echo "Saltados (patrón pero distinto size y no elegible): $skipped_size_mismatch"
+echo
+
+if (( num_dups == 0 )); then
+  echo "No se han encontrado duplicados según los criterios definidos. Nada que hacer."
+  exit 0
+fi
+
+if [[ "$mode" = "dry" ]]; then
+  echo "Dry run: no se borrará ningún archivo."
+  echo "Estos son los rm que se ejecutarían:"
+  echo
+  for f in "${dup_candidates[@]}"; do
+    echo "rm \"$f\""
+  done
+  echo
+  echo "Para borrar realmente, ejecuta:"
+  echo "  deduptime --run${allow_mismatch:+ --allow-size-mismatch} --dirs ${dirs[*]}"
+  exit 0
+fi
+
+# ---------------------------------------------------------
+# 4. Modo --run: confirmación y borrado real
+# ---------------------------------------------------------
+echo "Vas a BORRAR $num_dups archivo(s) que parecen duplicados."
+echo "Criterios:"
+echo "  - Nombre base: timestamp + opcional (n)"
+echo "  - Existe archivo base SIN paréntesis"
+echo "  - Por defecto: tamaño en bytes exactamente igual"
+echo "  - Con --allow-size-mismatch: también se borran duplicados más pequeños"
+echo
+printf "Escribe 'yes' para continuar: "
+read -r answer
+if [[ "$answer" != "yes" ]]; then
+  echo "Aborted."
+  exit 1
+fi
+
+echo
+echo "Borrando archivos duplicados..."
+for f in "${dup_candidates[@]}"; do
+  echo "rm \"$f\""
+  rm "$f"
+done
+
+echo
+echo "Hecho. Duplicados eliminados: $num_dups"

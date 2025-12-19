@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# brandof: muestra una marca simplificada (sony, ios, canon, etc.)
+# y la info real de Make/Model de exiftool para UN archivo.
+
+if [[ $# -ne 1 ]]; then
+  echo "Usage: brandof FILE"
+  exit 1
+fi
+
+file="$1"
+
+if [[ ! -f "$file" ]]; then
+  echo "Error: '$file' no es un archivo válido."
+  exit 1
+fi
+
+if ! command -v exiftool >/dev/null 2>&1; then
+  echo "Error: exiftool no está instalado o no está en el PATH."
+  exit 1
+fi
+
+make="$(exiftool -s -s -s -Make  "$file" 2>/dev/null || true)"
+model="$(exiftool -s -s -s -Model "$file" 2>/dev/null || true)"
+
+combo="$(printf '%s %s' "$make" "$model" | tr '[:upper:]' '[:lower:]')"
+
+brand="unknown"
+
+if [[ "$combo" == *sony* ]]; then
+  brand="sony"
+elif [[ "$combo" == *canon* ]]; then
+  brand="canon"
+elif [[ "$combo" == *nikon* ]]; then
+  brand="nikon"
+elif [[ "$combo" == *fujifilm* || "$combo" == *fuji* ]]; then
+  brand="fuji"
+elif [[ "$combo" == *gopro* ]]; then
+  brand="gopro"
+elif [[ "$combo" == *iphone* || "$combo" == *apple* || "$combo" == *ios* ]]; then
+  brand="ios"
+elif [[ "$combo" == *samsung* || "$combo" == *sm-* ]]; then
+  brand="samsung"
+elif [[ "$combo" == *pixel* || "$combo" == *google* ]]; then
+  brand="pixel"
+elif [[ "$combo" == *huawei* ]]; then
+  brand="huawei"
+elif [[ "$combo" == *xiaomi* || "$combo" == *redmi* || "$combo" == *" mi "* ]]; then
+  brand="xiaomi"
+fi
+
+echo "brand:  $brand"
+echo "make:   ${make:-<vacío>}"
+echo "model:  ${model:-<vacío>}"

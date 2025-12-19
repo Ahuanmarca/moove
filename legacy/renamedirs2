@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode="dry"
+prefix=""
+suffix=""
+
+# ---------------------------------------------------------
+# 1. Parse arguments
+# ---------------------------------------------------------
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --prefix )
+      shift
+      [[ $# -gt 0 ]] || { echo "Error: --prefix requiere un argumento"; exit 1; }
+      prefix="$1"
+      shift
+      ;;
+    --suffix )
+      shift
+      [[ $# -gt 0 ]] || { echo "Error: --suffix requiere un argumento"; exit 1; }
+      suffix="$1"
+      shift
+      ;;
+    -h|--help )
+      echo "Usage:"
+      echo "  renamedirs [--prefix STR] [--suffix STR]        # dry run"
+      echo "  renamedirs --run [--prefix STR] [--suffix STR]  # aplicar cambios"
+      echo
+      echo "Ejemplos:"
+      echo "  renamedirs --prefix 2024_"
+      echo "  renamedirs --suffix _edit"
+      echo "  renamedirs --run --prefix RAW_ --suffix _OK"
+      exit 0
+      ;;
+    * )
+      echo "Unknown argument: $1"
+      exit 1
+      ;;
+  esac
+done
+
+# ---------------------------------------------------------
+# 2. Validaciones básicas
+# ---------------------------------------------------------
+if [[ -z "$prefix" && -z "$suffix" ]]; then
+  echo "No se especificó ni --prefix ni --suffix."
+  echo "Nada que hacer."
+  exit 0
+fi
+
+# ---------------------------------------------------------
+# 3. Recolección de directorios (solo nivel actual)
+# ---------------------------------------------------------
+dirs=()
+while IFS= read -r -d '' d; do
+  dirs+=("$d")
+done < <(find . -mindepth 1 -maxdepth 1 -type d -print0)
+
+if [[ ${#dirs[@]} -eq 0 ]]; then
+  echo "No se encontraron directorios en el nivel actual."
+  exit 0
+fi
+
+echo "renamedirs - rename directories (non-recursive)"
+echo "------------------------------------------------"
+echo "Directory:  $PWD"
+echo "Mode:       $mode"
+echo "Prefix:     '$prefix'"
+echo "Suffix:     '$suffix'"
+echo
+
+# ---------------------------------------------------------
+# 4. Renombrado
+# ---------------------------------------------------------
+renamed=0
+skipped=0
+
+for d in "${dirs[@]}"; do
+  base="$(basename "$d")"
+  new="${prefix}${base}${suffix}"
+
+  # Si no cambia el nombre, saltar
+  if [[ "$base" == "$new" ]]; then
+    ((skipped++))
+    continue
+  fi
+
+  # Evitar colisiones
+  dest="./$new"
+  i=1
+  while [[ -e "$dest" ]]; do
+    dest="./${prefix}${base}${suffix}(${i})"
+    ((i++))
+  done
+
+  if [[ "$mode" = "dry" ]]; then
+    echo "mv \"$d\" \"$dest\""
+  else
+    mv "$d" "$dest"
+  fi
+
+  ((renamed++))
+done
+
+# ---------------------------------------------------------
+# 5. Resumen
+# ---------------------------------------------------------
+echo
+echo "Resumen:"
+echo "  Directorios procesados: ${#dirs[@]}"
+echo "  Renombrados:            $renamed"
+echo "  Sin cambios:            $skipped"
+
+if [[ "$mode" = "dry" ]]; then
+  echo
+  echo "Dry run: no se realizó ningún cambio."
+  echo "Para aplicar:"
+  echo "  renamedirs --run --prefix \"$prefix\" --suffix \"$suffix\""
+fi

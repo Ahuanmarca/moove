@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# movext: mueve archivos por extensión a <dest>/<ext>/ evitando colisiones.
+# Default: dry run
+
+mode="dry"
+dest=""
+exts=()
+
+usage() {
+  cat <<'EOF'
+Usage:
+  movext --ext EXT1 [EXT2 ...] --to DEST        # dry run (default)
+  movext --run --ext EXT1 [EXT2 ...] --to DEST  # move for real
+
+Examples:
+  movext --ext jpg jpeg heic --to ./raw
+  movext --run --ext mp4 mov mkv --to /Volumes/P4TB/INBOX
+EOF
+}
+
+# ---------------------------------------------------------
+# Parse args
+# ---------------------------------------------------------
+if [[ $# -eq 0 ]]; then
+  echo "Error: faltan argumentos."
+  usage
+  exit 1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --to )
+      shift
+      [[ $# -gt 0 ]] || { echo "Error: --to requiere un destino."; exit 1; }
+      dest="$1"
+      shift
+      ;;
+    --ext )
+      shift
+      [[ $# -gt 0 ]] || { echo "Error: --ext requiere al menos una extensión."; exit 1; }
+      while [[ $# -gt 0 && "$1" != --* ]]; do
+        # normaliza: sin punto inicial, a minúsculas
+        e="${1#.}"
+        e="$(printf '%s' "$e" | tr '[:upper:]' '[:lower:]')"
+        exts+=("$e")
+        shift
+      done
+      ;;
+    -h|--help )
+      usage
+      exit 0
+      ;;
+    * )
+      echo "Unknown option: $1"
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z "$dest" ]]; then
+  echo "Error: debes pasar destino con --to"
+  usage
+  exit 1
+fi
+
+if [[ ${#exts[@]} -eq 0 ]]; then
+  echo "Error: debes pasar al menos una extensión con --ext"
+  usage
+  exit 1
+fi
+
+# ---------------------------------------------------------
+# Resolve destination
+# ---------------------------------------------------------
+mkdir -p "$dest"
+
+if [[ "$mode" = "dry" ]]; then
+  mv_cmd="echo mv"
+else
+  mv_cmd="mv"
+fi
+
+# ---------------------------------------------------------
+# Build find expression: ( -iname '*.ext1' -o -iname '*.ext2' ... )
+# ---------------------------------------------------------
+find_args=( "(" )
+for i in "${!exts[@]}"; do
+  ext="${exts[$i]}"
+  find_args+=( -iname "*.${ext}" )
+  if [[ $i -lt $((${#exts[@]} - 1)) ]]; then
+    find_args+=( -o )
+  fi
+done
+find_args+=( ")" )
+
+# ---------------------------------------------------------
+# Move
+# ---------------------------------------------------------
+find . -type f "${find_args[@]}" -print0 |
+while IFS= read -r -d '' file; do
+  base="$(basename "$file")"
+  name="${base%.*}"
+  ext="${base##*.}"
+  ext_lc="$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')"
+
+  # target subdir per extension
+  dest_dir="$dest/$ext_lc"
+  mkdir -p "$dest_dir"
+
+  dest_path="$dest_dir/$base"
+
+  i=1
+  while [[ -e "$dest_path" ]]; do
+    dest_path="$dest_dir/${name}(${i}).${ext_lc}"
+    ((i++))
+  done
+
+  $mv_cmd "$file" "$dest_path"
+done

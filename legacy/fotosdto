@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target="fotos_conDateTimeOriginal"   # destination folder inside current directory
+
+# ---------------------------------------------------------
+# 0. Helper: returns 0 if file HAS DateTimeOriginal
+# ---------------------------------------------------------
+has_dto() {
+  local file="$1"
+  local dto
+  dto="$(exiftool -s -s -s -DateTimeOriginal "$file" 2>/dev/null || true)"
+  # Si NO está vacío, sí tiene DateTimeOriginal
+  if [[ -n "$dto" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------
+# 1. Parse arguments: mode (dry/run) + dirs + by-dir
+# ---------------------------------------------------------
+mode="dry"
+dirs=()
+by_dir="false"
+
+if [[ $# -eq 0 ]]; then
+  echo "Error: debes indicar al menos una carpeta con --dirs"
+  echo "Ejemplo: fotosdto --dirs fotos whatsapp"
+  exit 1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --dirs )
+      shift
+      if [[ $# -eq 0 ]]; then
+        echo "Error: --dirs requiere al menos un directorio"
+        exit 1
+      fi
+      while [[ $# -gt 0 && $1 != --* ]]; do
+        dirs+=("$1")
+        shift
+      done
+      ;;
+    --by-dir )
+      by_dir="true"
+      shift
+      ;;
+    -h|--help )
+      echo "Usage:"
+      echo "  fotosdto --dirs d1 [d2 ...]          # dry run (no mueve nada)"
+      echo "  fotosdto --run --dirs d1 [d2 ...]    # mueve de verdad (sin subcarpetas)"
+      echo "  fotosdto --run --by-dir --dirs d1…   # mueve creando subcarpetas por dir origen"
+      echo
+      echo "Ejemplo:"
+      echo "  cd /Volumes/P4TB/FOTOS_CONSOLIDADAS/2020"
+      echo "  fotosdto --dirs abi_2016"
+      echo "  fotosdto --by-dir --dirs abi_2016 whatsapp"
+      exit 0
+      ;;
+    * )
+      echo "Unknown argument: $1"
+      echo "Prueba: fotosdto --help"
+      exit 1
+      ;;
+  esac
+done
+
+if [[ ${#dirs[@]} -eq 0 ]]; then
+  echo "Error: no se especificaron directorios después de --dirs"
+  exit 1
+fi
+
+# ---------------------------------------------------------
+# 2. Safety checks
+# ---------------------------------------------------------
+if [[ "$PWD" = "$HOME" || "$PWD" = "/" || "$(dirname "$PWD")" = "/Volumes" ]]; then
+  echo "Safety check: No ejecuto fotosdto en $PWD"
+  echo "Ve a una carpeta concreta (por ejemplo, un año) antes de usarlo."
+  exit 1
+fi
+
+mkdir -p "$target"
+
+# ---------------------------------------------------------
+# 3. Pre-scan: count subdirectories and files WITH DateTimeOriginal
+# ---------------------------------------------------------
+num_dirs=0
+num_files_dto=0
+
+for d in "${dirs[@]}"; do
+  if [[ ! -d "$d" ]]; then
+    echo "Warning: '$d' no existe o no es un directorio. Ignorando."
+    continue
+  fi
+
+  count=$(
+    find "$d" -mindepth 1 -type d \
+      ! -path "./$target" \
+      ! -path "./$target/*" | wc -l | tr -d ' '
+  )
+  num_dirs=$((num_dirs + count))
+done
+
+# Total candidate files (para la barra de progreso global)
+total_candidates=$(
+  for d in "${dirs[@]}"; do
+    [[ -d "$d" ]] || continue
+    find "$d" -type f \
+      \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \) \
+      ! -path "./$target/*"
+  done | wc -l | tr -d ' '
+)
+
+# Pre-scan con barra de progreso (para evitar silencio)
+prescan_processed=0
+while IFS= read -r -d '' file; do
+  prescan_processed=$((prescan_processed + 1))
+  printf "\rPre-scan (checking DTO): %d / %d" "$prescan_processed" "$total_candidates"
+
+  if has_dto "$file"; then
+    num_files_dto=$((num_files_dto + 1))
+  fi
+done < <(
+  for d in "${dirs[@]}"; do
+    [[ -d "$d" ]] || continue
+    find "$d" -type f \
+      \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \) \
+      ! -path "./$target/*" -print0
+  done
+)
+echo
+echo
+
+echo "fotosdto - photos WITH DateTimeOriginal"
+echo "--------------------------------------------------"
+echo "Current directory:        $PWD"
+echo "Scanning dirs:            ${dirs[*]}"
+echo "Target folder:            ./$target"
+echo "Group by source dir:      $by_dir"
+echo "Subdirectories found:     $num_dirs"
+echo "Files WITH DTO to move:   $num_files_dto"
+echo "Total files to examine:   $total_candidates"
+echo
+
+if [[ "$mode" = "dry" ]]; then
+  echo "Dry run. No files will be moved."
+  echo "Para mover de verdad, ejecuta:"
+  echo "  fotosdto --run${by_dir:+ --by-dir} --dirs ${dirs[*]}"
+  echo
+  mv_cmd="echo mv"
+else
+  if (( num_files_dto == 0 )); then
+    echo "No se encontraron fotos con DateTimeOriginal. Nada que hacer."
+    exit 0
+  fi
+
+  if [[ "$by_dir" == "true" ]]; then
+    echo "Vas a mover $num_files_dto foto(s) CON DateTimeOriginal a './$target/<carpeta_origen>/'."
+  else
+    echo "Vas a mover $num_files_dto foto(s) CON DateTimeOriginal a './$target/'."
+  fi
+  printf "Escribe 'yes' para continuar: "
+  read -r answer
+  [[ "$answer" = "yes" ]] || { echo "Aborted."; exit 1; }
+
+  mv_cmd="mv"
+fi
+
+# ---------------------------------------------------------
+# 4. Move loop: only files WITH DateTimeOriginal, with global progress
+# ---------------------------------------------------------
+processed=0
+processed_move=0
+
+while IFS= read -r -d '' file; do
+  processed=$((processed + 1))
+
+  if has_dto "$file"; then
+    processed_move=$((processed_move + 1))
+
+    base=$(basename "$file")
+    name="${base%.*}"
+    ext="${base##*.}"
+
+    # Determinar carpeta de origen (primer componente del path)
+    rel="${file#./}"              # quita un posible prefijo "./"
+    src_dir="${rel%%/*}"          # primer segmento antes de la primera "/"
+
+    if [[ "$by_dir" == "true" ]]; then
+      mkdir -p "./$target/$src_dir"
+      dest="./$target/$src_dir/$base"
+    else
+      dest="./$target/$base"
+    fi
+
+    i=1
+    while [[ -e "$dest" ]]; do
+      if [[ "$by_dir" == "true" ]]; then
+        dest="./$target/$src_dir/${name}(${i}).${ext}"
+      else
+        dest="./$target/${name}(${i}).${ext}"
+      fi
+      ((i++))
+    done
+
+    $mv_cmd "$file" "$dest"
+  fi
+
+  printf "\rProcessing: %d / %d | moved: %d / %d" \
+    "$processed" "$total_candidates" "$processed_move" "$num_files_dto"
+
+done < <(
+  for d in "${dirs[@]}"; do
+    [[ -d "$d" ]] || continue
+    find "$d" -type f \
+      \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \) \
+      ! -path "./$target/*" -print0
+  done
+)
+
+echo
+echo "Done."
+echo "Processed files: $processed / $total_candidates"
+echo "Moved files:     $processed_move / $num_files_dto"

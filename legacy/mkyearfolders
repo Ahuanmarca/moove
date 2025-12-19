@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Crea carpetas de años (2010–2025) con subcarpetas:
+#   fotos, videos, raw, otros
+#
+# Uso:
+#   mkyearfolders              # en el directorio actual
+#   mkyearfolders /ruta/base   # en /ruta/base
+
+base_dir="${1:-.}"
+
+if [[ ! -d "$base_dir" ]]; then
+  echo "Error: '$base_dir' no es un directorio válido."
+  exit 1
+fi
+
+for year in {2010..2025}; do
+  year_dir="$base_dir/$year"
+  echo "Creando estructura en: $year_dir"
+  mkdir -p "$year_dir/fotos" \
+           "$year_dir/videos" \
+           "$year_dir/raw" \
+           "$year_dir/otros"
+done
+
+echo "Listo."

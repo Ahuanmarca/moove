@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode="dry"
+dirs=()
+
+# ---------------------------------------------------------
+# Parse arguments
+# ---------------------------------------------------------
+if [[ $# -eq 0 ]]; then
+  echo "Usage:"
+  echo "  renamefiles --dirs DIR1 [DIR2 ...]        # dry run"
+  echo "  renamefiles --run --dirs DIR1 [DIR2 ...]  # apply"
+  exit 1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --dirs )
+      shift
+      while [[ $# -gt 0 && "$1" != --* ]]; do
+        dirs+=("$1")
+        shift
+      done
+      ;;
+    -h|--help )
+      echo "Usage:"
+      echo "  renamefiles --dirs DIR1 [DIR2 ...]"
+      echo "  renamefiles --run --dirs DIR1 [DIR2 ...]"
+      exit 0
+      ;;
+    * )
+      echo "Unknown argument: $1"
+      exit 1
+      ;;
+  esac
+done
+
+[[ ${#dirs[@]} -eq 0 ]] && { echo "Error: debes especificar al menos un directorio"; exit 1; }
+
+# ---------------------------------------------------------
+# Process files
+# ---------------------------------------------------------
+for dir in "${dirs[@]}"; do
+  [[ -d "$dir" ]] || { echo "Warning: '$dir' no es un directorio. Se ignora."; continue; }
+
+  for file in "$dir"/*; do
+    [[ -f "$file" ]] || continue
+
+    base="$(basename "$file")"
+    new="$base"
+
+    # Transformations
+    new="$(printf '%s' "$new" | tr '[:upper:]' '[:lower:]')"
+    new="${new// /_}"
+    new="${new//(/_}"
+    new="${new//)/_}"
+
+    # Skip if unchanged
+    [[ "$base" = "$new" ]] && continue
+
+    src="$dir/$base"
+    dst="$dir/$new"
+
+    # Avoid collisions
+    if [[ -e "$dst" ]]; then
+      i=1
+      name="${new%.*}"
+      ext="${new##*.}"
+      [[ "$name" = "$ext" ]] && ext=""
+      while [[ -e "$dir/${name}(${i})${ext:+.$ext}" ]]; do
+        ((i++))
+      done
+      dst="$dir/${name}(${i})${ext:+.$ext}"
+    fi
+
+    if [[ "$mode" = "run" ]]; then
+      mv "$src" "$dst"
+    else
+      echo "mv \"$src\" \"$dst\""
+    fi
+  done
+done
+
+if [[ "$mode" = "dry" ]]; then
+  echo
+  echo "Dry run: no se ha renombrado ningún archivo."
+  echo "Para aplicar los cambios:"
+  echo "  renamefiles --run --dirs ${dirs[*]}"
+fi

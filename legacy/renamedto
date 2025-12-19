@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Renombra fotos según DateTimeOriginal:
+# YYYYMMDD_hhmmss_milliseconds.extension
+#
+# Con --prefix-oldname:
+# YYYYMMDD_hhmmss_milliseconds_oldname.extension
+
+mode="dry"
+dirs=()
+no_prescan="false"
+prefix_oldname="false"
+
+# ---------------------------------------------------------
+# 1. Parse arguments
+# ---------------------------------------------------------
+if [[ $# -eq 0 ]]; then
+  echo "Error: debes especificar carpetas con --dirs"
+  echo "Ejemplo:"
+  echo "  renamedto --dirs fotos procesadas"
+  exit 1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --no-prescan )
+      no_prescan="true"
+      shift
+      ;;
+    --prefix-oldname )
+      prefix_oldname="true"
+      shift
+      ;;
+    --dirs )
+      shift
+      if [[ $# -eq 0 ]]; then
+        echo "Error: --dirs requiere al menos una carpeta"
+        exit 1
+      fi
+      while [[ $# -gt 0 && "$1" != --* ]]; do
+        dirs+=("$1")
+        shift
+      done
+      ;;
+    -h|--help )
+      echo "Usage:"
+      echo "  renamedto --dirs DIR1 [DIR2 ...]                          # dry run"
+      echo "  renamedto --run --dirs DIR1 [DIR2 ...]                    # renombra de verdad (con pre-scan + confirmación)"
+      echo "  renamedto --run --no-prescan --dirs DIR1 [DIR2...]        # renombra de verdad SIN pre-scan NI confirmación"
+      echo "  renamedto --prefix-oldname --dirs DIR1 [DIR2 ...]         # dry run (nuevo_nombre + '_' + nombre_antiguo)"
+      echo "  renamedto --run --prefix-oldname --dirs DIR1 [DIR2 ...]   # aplica (nuevo_nombre + '_' + nombre_antiguo)"
+      exit 0
+      ;;
+    * )
+      echo "Unknown argument: $1"
+      echo "Try: renamedto --help"
+      exit 1
+      ;;
+  esac
+done
+
+if [[ ${#dirs[@]} -eq 0 ]]; then
+  echo "Error: no se especificaron directorios después de --dirs"
+  exit 1
+fi
+
+# ---------------------------------------------------------
+# 2. Safety check del directorio actual
+# ---------------------------------------------------------
+if [[ "$PWD" = "$HOME" || "$PWD" = "/" || "$(dirname "$PWD")" = "/Volumes" ]]; then
+  echo "Safety check: no ejecuto renamedto en $PWD"
+  echo "Debes navegar a una carpeta segura, por ejemplo un año:"
+  echo "   cd /ruta/FOTOS/2020"
+  exit 1
+fi
+
+echo "renamedto - rename photos based on DateTimeOriginal"
+echo "--------------------------------------------------"
+echo "Current directory:   $PWD"
+echo "Mode:                $mode"
+echo "Dirs to scan:        ${dirs[*]}"
+echo "No pre-scan:         $no_prescan"
+echo "Prefix old name:     $prefix_oldname"
+echo
+
+# ---------------------------------------------------------
+# 3. Total candidate files (para barra de progreso global)
+# ---------------------------------------------------------
+total_candidates=$(
+  for d in "${dirs[@]}"; do
+    [[ -d "$d" ]] || continue
+    find "$d" -type f \
+      \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \)
+  done | wc -l | tr -d ' '
+)
+
+prescan_to_rename=0
+
+# ---------------------------------------------------------
+# 4. Pre-scan con barra de progreso (opcional)
+# ---------------------------------------------------------
+if [[ "$no_prescan" != "true" ]]; then
+  prescan_processed=0
+  prescan_with_dto=0
+  prescan_no_dto=0
+  prescan_same_name=0
+  prescan_to_rename=0
+
+  while IFS= read -r -d '' file; do
+    prescan_processed=$((prescan_processed + 1))
+    printf "\rPre-scan (checking DTO): %d / %d" "$prescan_processed" "$total_candidates"
+
+    dto="$(exiftool -s -s -s -DateTimeOriginal -d '%Y%m%d_%H%M%S' "$file" 2>/dev/null || true)"
+    if [[ -z "$dto" ]]; then
+      prescan_no_dto=$((prescan_no_dto + 1))
+      continue
+    fi
+    prescan_with_dto=$((prescan_with_dto + 1))
+
+    subsec="$(exiftool -s -s -s -SubSecTimeOriginal "$file" 2>/dev/null || true)"
+    if [[ -n "$subsec" ]]; then
+      digits="${subsec//[^0-9]/}"
+      if [[ -z "$digits" ]]; then
+        ms="000"
+      else
+        truncated="${digits:0:3}"
+        ms="$(printf '%03d' "$((10#$truncated))")"
+      fi
+    else
+      ms="000"
+    fi
+
+    ext="${file##*.}"
+    ext="$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')"
+
+    oldbase="$(basename "$file")"
+    old_noext="${oldbase%.*}"
+
+    if [[ "$prefix_oldname" = "true" ]]; then
+      newbase="${dto}_${ms}_${old_noext}.${ext}"
+    else
+      newbase="${dto}_${ms}.${ext}"
+    fi
+
+    if [[ "$oldbase" = "$newbase" ]]; then
+      prescan_same_name=$((prescan_same_name + 1))
+    else
+      prescan_to_rename=$((prescan_to_rename + 1))
+    fi
+  done < <(
+    for d in "${dirs[@]}"; do
+      [[ -d "$d" ]] || { echo; echo "Warning: '$d' no es un directorio. Ignorando."; continue; }
+      find "$d" -type f \
+        \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \) \
+        -print0
+    done
+  )
+
+  echo
+  echo
+  echo "Pre-scan summary:"
+  echo "  Total files examined:        $total_candidates"
+  echo "  With DateTimeOriginal:       $prescan_with_dto"
+  echo "  Without DateTimeOriginal:    $prescan_no_dto"
+  echo "  Already correct filename:    $prescan_same_name"
+  echo "  Would be renamed:            $prescan_to_rename"
+  echo
+
+  # ---------------------------------------------------------
+  # 5. Confirmación si es --run (solo si hay pre-scan)
+  # ---------------------------------------------------------
+  if [[ "$mode" = "run" ]]; then
+    if (( prescan_to_rename == 0 )); then
+      echo "No hay archivos para renombrar. Nada que hacer."
+      exit 0
+    fi
+
+    echo "Vas a renombrar $prescan_to_rename archivo(s)."
+    printf "Escribe 'yes' para continuar: "
+    read -r answer
+    [[ "$answer" = "yes" ]] || { echo "Aborted."; exit 1; }
+    echo
+  fi
+fi
+
+# ---------------------------------------------------------
+# 6. Proceso principal: recorrer solo los dirs indicados (con progreso)
+# ---------------------------------------------------------
+processed=0
+renamed_count=0
+skipped_no_dto=0
+skipped_same_name=0
+
+while IFS= read -r -d '' file; do
+  processed=$((processed + 1))
+
+  # DateTimeOriginal → base YYYYMMDD_HHMMSS
+  dto="$(exiftool -s -s -s -DateTimeOriginal -d '%Y%m%d_%H%M%S' "$file" 2>/dev/null || true)"
+  if [[ -z "$dto" ]]; then
+    skipped_no_dto=$((skipped_no_dto + 1))
+    if [[ "$no_prescan" = "true" ]]; then
+      printf "\rProcessing: %d / %d | renamed: %d" \
+        "$processed" "$total_candidates" "$renamed_count"
+    else
+      printf "\rProcessing: %d / %d | renamed: %d / %d" \
+        "$processed" "$total_candidates" "$renamed_count" "$prescan_to_rename"
+    fi
+    continue
+  fi
+
+  # SubSecTimeOriginal → milisegundos
+  subsec="$(exiftool -s -s -s -SubSecTimeOriginal "$file" 2>/dev/null || true)"
+  if [[ -n "$subsec" ]]; then
+    digits="${subsec//[^0-9]/}"
+    if [[ -z "$digits" ]]; then
+      ms="000"
+    else
+      truncated="${digits:0:3}"
+      ms="$(printf '%03d' "$((10#$truncated))")"
+    fi
+  else
+    ms="000"
+  fi
+
+  ext="${file##*.}"
+  ext="$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')"
+
+  dirpath="$(dirname "$file")"
+  oldbase="$(basename "$file")"
+  old_noext="${oldbase%.*}"
+
+  if [[ "$prefix_oldname" = "true" ]]; then
+    newbase="${dto}_${ms}_${old_noext}.${ext}"
+  else
+    newbase="${dto}_${ms}.${ext}"
+  fi
+
+  dest="$dirpath/$newbase"
+
+  # Si ya tiene el nombre correcto, saltar
+  if [[ "$oldbase" = "$newbase" ]]; then
+    skipped_same_name=$((skipped_same_name + 1))
+    if [[ "$no_prescan" = "true" ]]; then
+      printf "\rProcessing: %d / %d | renamed: %d" \
+        "$processed" "$total_candidates" "$renamed_count"
+    else
+      printf "\rProcessing: %d / %d | renamed: %d / %d" \
+        "$processed" "$total_candidates" "$renamed_count" "$prescan_to_rename"
+    fi
+    continue
+  fi
+
+  # Evitar colisiones
+  i=1
+  while [[ -e "$dest" ]]; do
+    if [[ "$prefix_oldname" = "true" ]]; then
+      newbase_variant="${dto}_${ms}(${i})_${old_noext}.${ext}"
+    else
+      newbase_variant="${dto}_${ms}(${i}).${ext}"
+    fi
+    dest="$dirpath/$newbase_variant"
+    ((i++))
+  done
+
+  if [[ "$mode" = "dry" ]]; then
+    echo "mv \"$file\" \"$dest\""
+  else
+    mv "$file" "$dest"
+  fi
+
+  renamed_count=$((renamed_count + 1))
+
+  if [[ "$no_prescan" = "true" ]]; then
+    printf "\rProcessing: %d / %d | renamed: %d" \
+      "$processed" "$total_candidates" "$renamed_count"
+  else
+    printf "\rProcessing: %d / %d | renamed: %d / %d" \
+      "$processed" "$total_candidates" "$renamed_count" "$prescan_to_rename"
+  fi
+
+done < <(
+  for d in "${dirs[@]}"; do
+    [[ -d "$d" ]] || { echo "Warning: '$d' no es un directorio. Ignorando."; continue; }
+    find "$d" -type f \
+      \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \) \
+      -print0
+  done
+)
+
+echo
+echo
+
+# ---------------------------------------------------------
+# 7. Resumen
+# ---------------------------------------------------------
+echo "Summary:"
+echo "  Renamed files:                 $renamed_count"
+echo "  Skipped (no DateTimeOriginal): $skipped_no_dto"
+echo "  Skipped (already correct):     $skipped_same_name"
+
+if [[ "$mode" = "dry" ]]; then
+  echo
+  echo "Dry run only. Nothing renamed."
+  echo "To apply changes:"
+  echo "  renamedto --run --dirs ${dirs[*]}"
+fi

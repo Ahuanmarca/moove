@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# mooveraw: mover archivos RAW a la estructura consolidada.
+#
+# Reglas:
+#   - Se procesan SOLO archivos RAW
+#   - Se usa DateTimeOriginal para decidir el año
+#   - NO se valida el nombre del archivo
+#   - NO se comparan fechas de filesystem
+#   - Se evitan colisiones en destino
+#
+# Destino (hardcoded):
+#   /Volumes/P4TB/FOTOS_CONSOLIDADAS/CONSOLIDADO/<year>/raw/
+#
+# Uso:
+#   mooveraw --dir /ruta/de/trabajo           # dry run
+#   mooveraw --run --dir /ruta/de/trabajo    # mover de verdad
+
+DEST_ROOT="/Volumes/P4TB/FOTOS_CONSOLIDADAS/CONSOLIDADO"
+
+mode="dry"
+scan_dir=""
+
+# ---------------------------------------------------------
+# 1. Parse arguments
+# ---------------------------------------------------------
+if [[ $# -eq 0 ]]; then
+  echo "Error: debes especificar el directorio a escanear con --dir"
+  exit 1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --dir )
+      shift
+      [[ $# -gt 0 ]] || { echo "Error: --dir requiere una ruta"; exit 1; }
+      scan_dir="$1"
+      shift
+      ;;
+    -h|--help )
+      echo "Usage:"
+      echo "  mooveraw --dir DIR              # dry run"
+      echo "  mooveraw --run --dir DIR        # mover de verdad"
+      exit 0
+      ;;
+    * )
+      echo "Unknown argument: $1"
+      exit 1
+      ;;
+  esac
+done
+
+[[ -n "$scan_dir" ]] || { echo "Error: no se especificó --dir"; exit 1; }
+
+# ---------------------------------------------------------
+# 2. Checks básicos
+# ---------------------------------------------------------
+if ! command -v exiftool >/dev/null 2>&1; then
+  echo "Error: exiftool no está instalado o no está en el PATH."
+  exit 1
+fi
+
+if [[ ! -d "$scan_dir" ]]; then
+  echo "Error: '$scan_dir' no es un directorio válido."
+  exit 1
+fi
+
+if [[ ! -d "$DEST_ROOT" ]]; then
+  echo "Error: el directorio de destino no existe:"
+  echo "  $DEST_ROOT"
+  exit 1
+fi
+
+if [[ "$scan_dir" = "$HOME" || "$scan_dir" = "/" || "$(dirname "$scan_dir")" = "/Volumes" ]]; then
+  echo "Safety check: me niego a escanear '$scan_dir'"
+  exit 1
+fi
+
+echo "mooveraw - mover archivos RAW a la estructura consolidada"
+echo "---------------------------------------------------------"
+echo "Directorio origen:   $scan_dir"
+echo "Directorio destino:  $DEST_ROOT  (hardcoded)"
+echo "Modo:                $mode"
+echo
+echo "ADVERTENCIA:"
+echo "  - Se moverán TODOS los RAW con DateTimeOriginal."
+echo "  - No se valida nombre ni fechas del sistema."
+echo
+
+# ---------------------------------------------------------
+# 3. Construir lista de RAW una sola vez
+# ---------------------------------------------------------
+listfile="$(mktemp)"
+trap 'rm -f "$listfile"' EXIT
+
+find "$scan_dir" -type f \
+  \( -iname '*.arw' -o -iname '*.nef' -o -iname '*.cr2' -o -iname '*.cr3' \
+     -o -iname '*.raf' -o -iname '*.orf' -o -iname '*.rw2' \
+     -o -iname '*.pef' -o -iname '*.dng' \) \
+  -print0 > "$listfile"
+
+total_candidates=$(tr -cd '\0' < "$listfile" | wc -c | tr -d ' ')
+
+if (( total_candidates == 0 )); then
+  echo "No se encontraron archivos RAW."
+  exit 0
+fi
+
+# ---------------------------------------------------------
+# 4. Pre-scan: contar cuántos tienen DateTimeOriginal
+# ---------------------------------------------------------
+prescan_processed=0
+prescan_movable=0
+prescan_no_dto=0
+
+while IFS= read -r -d '' file; do
+  ((prescan_processed++))
+  printf "\rPre-scan (reading DateTimeOriginal): %d / %d" \
+    "$prescan_processed" "$total_candidates"
+
+  dto="$(exiftool -s -s -s -DateTimeOriginal "$file" 2>/dev/null || true)"
+  if [[ -z "$dto" ]]; then
+    ((prescan_no_dto++))
+    continue
+  fi
+
+  ((prescan_movable++))
+done < "$listfile"
+
+echo
+echo
+echo "Pre-scan summary:"
+echo "  RAW encontrados:             $total_candidates"
+echo "  Con DateTimeOriginal:        $prescan_movable"
+echo "  Sin DateTimeOriginal:        $prescan_no_dto"
+echo
+
+# ---------------------------------------------------------
+# 5. Confirmación si es --run
+# ---------------------------------------------------------
+if [[ "$mode" = "run" ]]; then
+  if (( prescan_movable == 0 )); then
+    echo "No hay RAW con DateTimeOriginal. Nada que hacer."
+    exit 0
+  fi
+
+  echo "Vas a mover $prescan_movable archivo(s) RAW."
+  printf "Escribe 'yes' para continuar: "
+  read -r answer
+  [[ "$answer" = "yes" ]] || { echo "Aborted."; exit 1; }
+  echo
+fi
+
+# ---------------------------------------------------------
+# 6. Proceso real (con barra de progreso)
+# ---------------------------------------------------------
+processed=0
+moved_count=0
+skipped_no_dto=0
+
+while IFS= read -r -d '' file; do
+  ((processed++))
+
+  dto="$(exiftool -s -s -s -DateTimeOriginal -d '%Y' "$file" 2>/dev/null || true)"
+  if [[ -z "$dto" ]]; then
+    ((skipped_no_dto++))
+    printf "\rProcessing: %d / %d | moved: %d / %d" \
+      "$processed" "$total_candidates" "$moved_count" "$prescan_movable"
+    continue
+  fi
+
+  year="$dto"
+  dest_dir="$DEST_ROOT/$year/raw"
+
+  base="$(basename "$file")"
+  ext="${base##*.}"
+  ext_lc="$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')"
+  name_noext="${base%.*}"
+
+  dest="$dest_dir/$base"
+  i=1
+  while [[ -e "$dest" ]]; do
+    dest="$dest_dir/${name_noext}(${i}).${ext_lc}"
+    ((i++))
+  done
+
+  if [[ "$mode" = "dry" ]]; then
+    echo "mv \"$file\" \"$dest\""
+  else
+    mkdir -p "$dest_dir"
+    mv "$file" "$dest"
+  fi
+
+  ((moved_count++))
+
+  printf "\rProcessing: %d / %d | moved: %d / %d" \
+    "$processed" "$total_candidates" "$moved_count" "$prescan_movable"
+
+done < "$listfile"
+
+echo
+echo
+
+# ---------------------------------------------------------
+# 7. Resumen
+# ---------------------------------------------------------
+echo "Resumen:"
+echo "  RAW examinados:          $processed / $total_candidates"
+echo "  Movidos (o listos):     $moved_count / $prescan_movable"
+echo "  Sin DateTimeOriginal:   $skipped_no_dto"
+
+if [[ "$mode" = "dry" ]]; then
+  echo
+  echo "Dry run: no se ha movido ningún archivo."
+  echo "Para aplicar:"
+  echo "  mooveraw --run --dir \"$scan_dir\""
+fi

@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target="fotos"   # destination folder inside current directory
+
+# ---------------------------------------------------------
+# 1. Parse arguments
+# ---------------------------------------------------------
+mode="dry"
+
+case "${1:-}" in
+  "" )
+    mode="dry"
+    ;;
+  --run )
+    mode="run"
+    ;;
+  -h|--help )
+    echo "Usage:"
+    echo "  moove        # dry run (default, no files moved)"
+    echo "  moove --run  # actually move files, with confirmation"
+    exit 0
+    ;;
+  * )
+    echo "Unknown option: $1"
+    echo "Try: moove --help"
+    exit 1
+    ;;
+esac
+
+# ---------------------------------------------------------
+# 2. Safety checks: refuse very dangerous locations
+#    - $HOME
+#    - /
+#    - root of a volume: /Volumes/SomeDisk
+# ---------------------------------------------------------
+if [ "$PWD" = "$HOME" ] || [ "$PWD" = "/" ] || [ "$(dirname "$PWD")" = "/Volumes" ]; then
+  echo "Refusing to run moove in this directory:"
+  echo "  $PWD"
+  echo
+  echo "Go to a specific folder (for example, a project or a year of photos)"
+  echo "and run moove there instead."
+  exit 1
+fi
+
+mkdir -p "$target"
+
+# ---------------------------------------------------------
+# 3. Pre-scan: count subdirectories and matching files
+# ---------------------------------------------------------
+num_dirs=$(
+  find . -mindepth 1 -type d \
+    ! -path "./$target" \
+    ! -path "./$target/*" \
+    | wc -l | tr -d ' '
+)
+
+num_files=$(
+  find . -mindepth 2 -type f \
+    \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heif' -o -iname '*.heic' \) \
+    ! -path "./$target/*" \
+    | wc -l | tr -d ' '
+)
+
+echo "moove - photo flattener"
+echo "--------------------------------------------------"
+echo "Current directory:     $PWD"
+echo "Target folder:         ./$target"
+echo "Subdirectories found:  $num_dirs"
+echo "Files to be moved:     $num_files"
+echo
+
+if [ "$mode" = "dry" ]; then
+  echo "Dry run (default). No files will be moved."
+  echo "This will show the mv commands that would be executed."
+  echo "To actually move files, run:"
+  echo "  moove --run"
+  echo
+  mv_cmd="echo mv"
+else
+  if [ "$num_files" -eq 0 ]; then
+    echo "No matching files found. Nothing to do."
+    exit 0
+  fi
+
+  echo "You are about to move $num_files files into './$target/'."
+  printf "Type 'yes' to continue: "
+  read -r answer
+  if [ "$answer" != "yes" ]; then
+    echo "Aborted."
+    exit 1
+  fi
+
+  mv_cmd="mv"
+fi
+
+# ---------------------------------------------------------
+# 4. Main loop: find and move (or echo) files
+# ---------------------------------------------------------
+find . -mindepth 2 -type f \
+  \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heif' -o -iname '*.heic' \) \
+  ! -path "./$target/*" -print0 |
+while IFS= read -r -d '' file; do
+  base=$(basename "$file")
+  name="${base%.*}"
+  ext="${base##*.}"
+
+  dest="./$target/$base"
+  i=1
+  # If there's a collision, try "name(1).ext", "name(2).ext", etc.
+  while [ -e "$dest" ]; do
+    dest="./$target/${name}(${i}).${ext}"
+    i=$((i+1))
+  done
+
+  $mv_cmd "$file" "$dest"
+done

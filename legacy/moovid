@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target="videos"   # destination folder inside current directory
+
+# ---------------------------------------------------------
+# 1. Parse arguments
+# ---------------------------------------------------------
+mode="dry"
+by_dir="false"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --by-dir )
+      by_dir="true"
+      shift
+      ;;
+    -h|--help )
+      echo "Usage:"
+      echo "  moovid                    # dry run (no files moved)"
+      echo "  moovid --run              # move videos into ./videos/"
+      echo "  moovid --by-dir --run     # move videos into ./videos/<source_dir>/"
+      exit 0
+      ;;
+    * )
+      echo "Unknown option: $1"
+      echo "Try: moovid --help"
+      exit 1
+      ;;
+  esac
+done
+
+# ---------------------------------------------------------
+# 2. Safety checks
+# ---------------------------------------------------------
+if [[ "$PWD" = "$HOME" || "$PWD" = "/" || "$(dirname "$PWD")" = "/Volumes" ]]; then
+  echo "Refusing to run moovid in this directory:"
+  echo "  $PWD"
+  echo
+  echo "Go to a specific folder (for example, a project or a year of videos)"
+  echo "and run moovid there instead."
+  exit 1
+fi
+
+mkdir -p "$target"
+
+# ---------------------------------------------------------
+# 3. Pre-scan
+# ---------------------------------------------------------
+num_dirs=$(
+  find . -mindepth 1 -type d \
+    ! -path "./$target" \
+    ! -path "./$target/*" \
+    | wc -l | tr -d ' '
+)
+
+num_files=$(
+  find . -mindepth 2 -type f \
+    \( -iname '*.mp4' -o -iname '*.mov' -o -iname '*.mkv' \) \
+    ! -path "./$target/*" \
+    | wc -l | tr -d ' '
+)
+
+echo "moovid - video flattener"
+echo "--------------------------------------------------"
+echo "Current directory:     $PWD"
+echo "Target folder:         ./$target"
+echo "Group by source dir:   $by_dir"
+echo "Subdirectories found:  $num_dirs"
+echo "Video files to move:   $num_files"
+echo
+
+if [[ "$mode" = "dry" ]]; then
+  echo "Dry run (default). No files will be moved."
+  echo "To actually move files, run:"
+  echo "  moovid --run${by_dir:+ --by-dir}"
+  echo
+  mv_cmd="echo mv"
+else
+  if [[ "$num_files" -eq 0 ]]; then
+    echo "No matching video files found. Nothing to do."
+    exit 0
+  fi
+
+  if [[ "$by_dir" == "true" ]]; then
+    echo "You are about to move $num_files videos into './$target/<source_dir>/'."
+  else
+    echo "You are about to move $num_files videos into './$target/'."
+  fi
+
+  printf "Type 'yes' to continue: "
+  read -r answer
+  [[ "$answer" = "yes" ]] || { echo "Aborted."; exit 1; }
+
+  mv_cmd="mv"
+fi
+
+# ---------------------------------------------------------
+# 4. Main loop
+# ---------------------------------------------------------
+find . -mindepth 2 -type f \
+  \( -iname '*.mp4' -o -iname '*.mov' -o -iname '*.mkv' \) \
+  ! -path "./$target/*" -print0 |
+while IFS= read -r -d '' file; do
+  base="$(basename "$file")"
+  name="${base%.*}"
+  ext="${base##*.}"
+
+  # Determinar carpeta de origen
+  rel="${file#./}"
+  src_dir="${rel%%/*}"
+
+  if [[ "$by_dir" == "true" ]]; then
+    mkdir -p "./$target/$src_dir"
+    dest="./$target/$src_dir/$base"
+  else
+    dest="./$target/$base"
+  fi
+
+  i=1
+  while [[ -e "$dest" ]]; do
+    if [[ "$by_dir" == "true" ]]; then
+      dest="./$target/$src_dir/${name}(${i}).${ext}"
+    else
+      dest="./$target/${name}(${i}).${ext}"
+    fi
+    ((i++))
+  done
+
+  $mv_cmd "$file" "$dest"
+done

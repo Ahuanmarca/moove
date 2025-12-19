@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target="fotos_chats"   # destination folder inside current directory
+
+# ---------------------------------------------------------
+# 0. Helper: decide if a file *looks like* a chat/download image
+# ---------------------------------------------------------
+is_chat_like() {
+  local file="$1"
+  local base name
+  base="$(basename "$file")"
+  name="${base%.*}"
+
+  # 1) WhatsApp-style
+  if [[ "$name" =~ ^(IMG|VID|PTT|AUD)-[0-9]{8}-WA[0-9]{4} ]]; then
+    return 0
+  fi
+
+  # 2) Telegram
+  if [[ "$name" =~ ^photo_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2} ]]; then
+    return 0
+  fi
+  if [[ "$name" =~ ^video_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2} ]]; then
+    return 0
+  fi
+
+  # 3) Messenger
+  if [[ "$name" =~ ^received_[0-9]{8,} ]]; then
+    return 0
+  fi
+
+  # 4) Signal
+  if [[ "$name" =~ ^signal-[0-9]{4}-[0-9]{2}-[0-9]{2}- ]]; then
+    return 0
+  fi
+
+  # 5) UUID típico 8-4-4-4-12
+  if [[ "$name" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+    return 0
+  fi
+
+  # 6) Hash largo hexadecimal
+  if [[ "$name" =~ ^[0-9a-fA-F]{30,}$ ]]; then
+    return 0
+  fi
+
+  # 7) Nombre random muy largo
+  local name_len=${#name}
+  if (( name_len >= 40 )) && [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    return 0
+  fi
+
+  return 1
+}
+
+# ---------------------------------------------------------
+# 1. Parse arguments (modo: dry/run + dirs)
+# ---------------------------------------------------------
+mode="dry"
+dirs=()
+
+if [ "$#" -eq 0 ]; then
+  echo "Error: debes indicar al menos una carpeta con --dirs"
+  exit 1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --dirs )
+      shift
+      if [[ $# -eq 0 ]]; then
+        echo "Error: --dirs requiere al menos un directorio"
+        exit 1
+      fi
+      while [[ $# -gt 0 && $1 != --* ]]; do
+        dirs+=("$1")
+        shift
+      done
+      ;;
+    -h|--help )
+      echo "Usage:"
+      echo "  chatfotos --dirs d1 [d2 ...]       # dry run"
+      echo "  chatfotos --run --dirs d1 [d2 ...] # ejecuta de verdad"
+      exit 0
+      ;;
+    * )
+      echo "Unknown argument: $1"
+      exit 1
+      ;;
+  esac
+done
+
+if [[ ${#dirs[@]} -eq 0 ]]; then
+  echo "Error: no se especificaron directorios con --dirs"
+  exit 1
+fi
+
+# ---------------------------------------------------------
+# 2. Safety checks
+# ---------------------------------------------------------
+if [[ "$PWD" = "$HOME" || "$PWD" = "/" || "$(dirname "$PWD")" = "/Volumes" ]]; then
+  echo "Safety check: No ejecuto chatfotos en $PWD"
+  exit 1
+fi
+
+mkdir -p "$target"
+
+# ---------------------------------------------------------
+# 3. Pre-scan ONLY inside the specified dirs
+# ---------------------------------------------------------
+num_dirs=0
+num_files_chat=0
+
+for d in "${dirs[@]}"; do
+  if [[ ! -d "$d" ]]; then
+    echo "Warning: '$d' no existe. Ignorando."
+    continue
+  fi
+
+  count=$(
+    find "$d" -mindepth 1 -type d \
+      ! -path "./$target" \
+      ! -path "./$target/*" | wc -l | tr -d ' '
+  )
+  num_dirs=$((num_dirs + count))
+done
+
+while IFS= read -r -d '' file; do
+  if is_chat_like "$file"; then
+    num_files_chat=$((num_files_chat + 1))
+  fi
+done < <(
+  for d in "${dirs[@]}"; do
+    [[ -d "$d" ]] || continue
+    find "$d" -type f \
+      \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \) \
+      ! -path "./$target/*" -print0
+  done
+)
+
+echo "chatfotos - photos that look like chat/download images"
+echo "--------------------------------------------------"
+echo "Current directory:       $PWD"
+echo "Scanning dirs:           ${dirs[*]}"
+echo "Target folder:           ./$target"
+echo "Subdirectories found:    $num_dirs"
+echo "Chat-like files found:   $num_files_chat"
+echo
+
+if [[ "$mode" = "dry" ]]; then
+  echo "Dry run. No files will be moved."
+  echo "Run with:"
+  echo "  chatfotos --run --dirs ${dirs[*]}"
+  echo
+  mv_cmd="echo mv"
+else
+  if (( num_files_chat == 0 )); then
+    echo "No chat-like files found. Nothing to do."
+    exit 0
+  fi
+
+  echo "You are about to MOVE $num_files_chat chat-like files."
+  printf "Type 'yes' to continue: "
+  read -r answer
+  [[ "$answer" = "yes" ]] || { echo "Aborted."; exit 1; }
+
+  mv_cmd="mv"
+fi
+
+# ---------------------------------------------------------
+# 4. Actual move loop
+# ---------------------------------------------------------
+while IFS= read -r -d '' file; do
+  is_chat_like "$file" || continue
+
+  base=$(basename "$file")
+  name="${base%.*}"
+  ext="${base##*.}"
+
+  dest="./$target/$base"
+  i=1
+  while [[ -e "$dest" ]]; do
+    dest="./$target/${name}(${i}).${ext}"
+    ((i++))
+  done
+
+  $mv_cmd "$file" "$dest"
+done < <(
+  for d in "${dirs[@]}"; do
+    [[ -d "$d" ]] || continue
+    find "$d" -type f \
+      \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' \) \
+      ! -path "./$target/*" -print0
+  done
+)

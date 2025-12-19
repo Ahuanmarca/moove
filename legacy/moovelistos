@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# moovelistos: mover fotos ya "terminadas" a la estructura consolidada.
+#
+# Criterios para considerar una foto "lista":
+#   - DateTimeOriginal == FileCreateDate == FileModifyDate
+#   - Nombre: YYYYMMDD_hhmmss_mmm[lo-que-sea].extension
+#
+# Destino (hardcoded):
+#   /Volumes/P4TB/FOTOS_CONSOLIDADAS/CONSOLIDADO/<year>/fotos/
+#
+# Uso:
+#   moovelistos --dir /ruta/de/trabajo           # dry run
+#   moovelistos --run --dir /ruta/de/trabajo    # mover de verdad
+
+DEST_ROOT="/Volumes/P4TB/FOTOS_CONSOLIDADAS/CONSOLIDADO"
+
+mode="dry"
+scan_dir=""
+
+# ---------------------------------------------------------
+# 1. Parse arguments
+# ---------------------------------------------------------
+if [[ $# -eq 0 ]]; then
+  echo "Error: debes especificar el directorio a escanear con --dir"
+  echo "Ejemplo:"
+  echo "  moovelistos --dir /ruta/de/trabajo"
+  exit 1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run )
+      mode="run"
+      shift
+      ;;
+    --dir )
+      shift
+      if [[ $# -eq 0 ]]; then
+        echo "Error: --dir requiere una ruta"
+        exit 1
+      fi
+      scan_dir="$1"
+      shift
+      ;;
+    -h|--help )
+      echo "Usage:"
+      echo "  moovelistos --dir DIR              # dry run"
+      echo "  moovelistos --run --dir DIR        # mover de verdad"
+      echo
+      echo "Este script asume:"
+      echo "  - Que los archivos ya han sido renombrados a:"
+      echo "      YYYYMMDD_hhmmss_mmm[...].ext"
+      echo "  - Que DateTimeOriginal ya ha sido copiado a"
+      echo "    FileCreateDate y FileModifyDate (p.ej. con touchdto)."
+      exit 0
+      ;;
+    * )
+      echo "Unknown argument: $1"
+      echo "Prueba: moovelistos --help"
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z "$scan_dir" ]]; then
+  echo "Error: no se especificó --dir"
+  exit 1
+fi
+
+# ---------------------------------------------------------
+# 2. Checks básicos
+# ---------------------------------------------------------
+if ! command -v exiftool >/dev/null 2>&1; then
+  echo "Error: exiftool no está instalado o no está en el PATH."
+  exit 1
+fi
+
+if [[ ! -d "$scan_dir" ]]; then
+  echo "Error: '$scan_dir' no es un directorio válido."
+  exit 1
+fi
+
+# Destino hardcoded: comprobar que el volumen está montado
+if [[ ! -d "$DEST_ROOT" ]]; then
+  echo "Error: el directorio de destino no existe:"
+  echo "  $DEST_ROOT"
+  echo "¿Está montado el volumen /Volumes/P4TB?"
+  exit 1
+fi
+
+# Safety básica sobre el directorio que escaneamos
+if [[ "$scan_dir" = "$HOME" || "$scan_dir" = "/" || "$(dirname "$scan_dir")" = "/Volumes" ]]; then
+  echo "Safety check: me niego a escanear '$scan_dir'"
+  echo "Pasa un directorio de trabajo más concreto con --dir."
+  exit 1
+fi
+
+echo "moovelistos - mover fotos ya consolidadas a la estructura final"
+echo "----------------------------------------------------------------"
+echo "Directorio actual:   $PWD"
+echo "Directorio origen:   $scan_dir"
+echo "Directorio destino:  $DEST_ROOT  (hardcoded)"
+echo "Modo:                $mode"
+echo
+echo "ADVERTENCIA:"
+echo "  Este script asume que:"
+echo "    - El nombre del archivo codifica DateTimeOriginal."
+echo "    - FileCreateDate y FileModifyDate ya han sido igualados a DateTimeOriginal."
+echo
+
+# ---------------------------------------------------------
+# 3. Helper para comprobar si el nombre cumple el patrón
+#    YYYYMMDD_hhmmss_mmm[lo-que-sea]
+# ---------------------------------------------------------
+has_good_name() {
+  local base="$1"
+  local name="${base%.*}"
+  if [[ "$name" =~ ^([0-9]{8}_[0-9]{6}_[0-9]{3})(.*)$ ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------
+# 4. Construir lista de ficheros UNA sola vez (evita < <(...))
+# ---------------------------------------------------------
+listfile="$(mktemp)"
+trap 'rm -f "$listfile"' EXIT
+
+find "$scan_dir" -type f \
+  \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.heic' -o -iname '*.heif' \) \
+  -print0 > "$listfile"
+
+# Total candidate files (para barras de progreso globales)
+total_candidates=$(tr -cd '\0' < "$listfile" | wc -c | tr -d ' ')
+
+# ---------------------------------------------------------
+# 5. Pre-scan con barra de progreso (evitar silencio)
+# ---------------------------------------------------------
+prescan_processed=0
+prescan_movable=0
+prescan_skipped_bad_name=0
+prescan_skipped_no_dto=0
+prescan_skipped_mismatch_dates=0
+
+while IFS= read -r -d '' file; do
+  prescan_processed=$((prescan_processed + 1))
+  printf "\rPre-scan (checking ready): %d / %d" "$prescan_processed" "$total_candidates"
+
+  base="$(basename "$file")"
+  ext="${base##*.}"
+  ext_lc="$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')"
+
+  case "$ext_lc" in
+    jpg|jpeg|heic|heif) ;;
+    *) continue ;;
+  esac
+
+  if ! has_good_name "$base"; then
+    prescan_skipped_bad_name=$((prescan_skipped_bad_name + 1))
+    continue
+  fi
+
+  dto="$(exiftool -s -s -s -DateTimeOriginal -d '%Y:%m:%d %H:%M:%S' "$file" 2>/dev/null || true)"
+  if [[ -z "$dto" ]]; then
+    prescan_skipped_no_dto=$((prescan_skipped_no_dto + 1))
+    continue
+  fi
+
+  fcreate="$(exiftool -s -s -s -FileCreateDate -d '%Y:%m:%d %H:%M:%S' "$file" 2>/dev/null || true)"
+  fmodify="$(exiftool -s -s -s -FileModifyDate -d '%Y:%m:%d %H:%M:%S' "$file" 2>/dev/null || true)"
+
+  if [[ -z "$fcreate" || -z "$fmodify" || "$dto" != "$fcreate" || "$dto" != "$fmodify" ]]; then
+    prescan_skipped_mismatch_dates=$((prescan_skipped_mismatch_dates + 1))
+    continue
+  fi
+
+  prescan_movable=$((prescan_movable + 1))
+done < "$listfile"
+
+echo
+echo
+echo "Pre-scan summary:"
+echo "  Total files examined (jpg/jpeg/heic/heif):  $total_candidates"
+echo "  Would be moved (ready):                    $prescan_movable"
+echo "  Skipped (bad filename pattern):            $prescan_skipped_bad_name"
+echo "  Skipped (no DateTimeOriginal):             $prescan_skipped_no_dto"
+echo "  Skipped (DTO != Created/Modified):         $prescan_skipped_mismatch_dates"
+echo
+
+# ---------------------------------------------------------
+# 6. Confirmación si es --run
+# ---------------------------------------------------------
+if [[ "$mode" = "run" ]]; then
+  if (( prescan_movable == 0 )); then
+    echo "No hay archivos listos para mover. Nada que hacer."
+    exit 0
+  fi
+
+  echo "Vas a mover $prescan_movable archivo(s) al destino hardcoded."
+  printf "Escribe 'yes' para continuar: "
+  read -r answer
+  [[ "$answer" = "yes" ]] || { echo "Aborted."; exit 1; }
+  echo
+fi
+
+# ---------------------------------------------------------
+# 7. Proceso real (con barra de progreso)
+# ---------------------------------------------------------
+moved_count=0
+skipped_bad_name=0
+skipped_no_dto=0
+skipped_mismatch_dates=0
+processed=0
+
+while IFS= read -r -d '' file; do
+  processed=$((processed + 1))
+
+  base="$(basename "$file")"
+  ext="${base##*.}"
+  ext_lc="$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')"
+
+  case "$ext_lc" in
+    jpg|jpeg|heic|heif) ;;
+    *)
+      printf "\rProcessing: %d / %d | moved: %d / %d" \
+        "$processed" "$total_candidates" "$moved_count" "$prescan_movable"
+      continue
+      ;;
+  esac
+
+  if ! has_good_name "$base"; then
+    skipped_bad_name=$((skipped_bad_name + 1))
+    printf "\rProcessing: %d / %d | moved: %d / %d" \
+      "$processed" "$total_candidates" "$moved_count" "$prescan_movable"
+    continue
+  fi
+
+  dto="$(exiftool -s -s -s -DateTimeOriginal -d '%Y:%m:%d %H:%M:%S' "$file" 2>/dev/null || true)"
+  if [[ -z "$dto" ]]; then
+    skipped_no_dto=$((skipped_no_dto + 1))
+    printf "\rProcessing: %d / %d | moved: %d / %d" \
+      "$processed" "$total_candidates" "$moved_count" "$prescan_movable"
+    continue
+  fi
+
+  fcreate="$(exiftool -s -s -s -FileCreateDate -d '%Y:%m:%d %H:%M:%S' "$file" 2>/dev/null || true)"
+  fmodify="$(exiftool -s -s -s -FileModifyDate -d '%Y:%m:%d %H:%M:%S' "$file" 2>/dev/null || true)"
+
+  if [[ -z "$fcreate" || -z "$fmodify" || "$dto" != "$fcreate" || "$dto" != "$fmodify" ]]; then
+    skipped_mismatch_dates=$((skipped_mismatch_dates + 1))
+    printf "\rProcessing: %d / %d | moved: %d / %d" \
+      "$processed" "$total_candidates" "$moved_count" "$prescan_movable"
+    continue
+  fi
+
+  year="${dto%%:*}"
+  dest_dir="$DEST_ROOT/$year/fotos"
+
+  dest="$dest_dir/$base"
+  name_noext="${base%.*}"
+
+  i=1
+  while [[ -e "$dest" ]]; do
+    dest="$dest_dir/${name_noext}(${i}).${ext_lc}"
+    ((i++))
+  done
+
+  if [[ "$mode" = "dry" ]]; then
+    echo "mv \"$file\" \"$dest\""
+  else
+    mkdir -p "$dest_dir"
+    mv "$file" "$dest"
+  fi
+
+  moved_count=$((moved_count + 1))
+
+  printf "\rProcessing: %d / %d | moved: %d / %d" \
+    "$processed" "$total_candidates" "$moved_count" "$prescan_movable"
+
+done < "$listfile"
+
+echo
+echo
+
+# ---------------------------------------------------------
+# 8. Resumen
+# ---------------------------------------------------------
+echo "Resumen:"
+echo "  Archivos examinados (jpg/jpeg/heic/heif):  $processed / $total_candidates"
+echo "  Movidos (o listos para mover):            $moved_count / $prescan_movable"
+echo "  Saltados (nombre no cumple patrón):       $skipped_bad_name"
+echo "  Saltados (sin DateTimeOriginal):          $skipped_no_dto"
+echo "  Saltados (DTO != Created/Modified):       $skipped_mismatch_dates"
+
+if [[ "$mode" = "dry" ]]; then
+  echo
+  echo "Dry run: no se ha movido ningún archivo."
+  echo "Para aplicar los movimientos, ejecuta:"
+  echo "  moovelistos --run --dir \"$scan_dir\""
+fi
